@@ -1,0 +1,30 @@
+## Interface: 16001
+## Title: |cffA330C9ZipTrix|r GroupLoot
+## Notes: Automated Group Loot & Gargul Raid Chat rolling for Warcraft Forever with class-safe custom profiles, spec wishlists, drag-and-drop, and DarkMode/EllesmereUI/ElvUI skinning. Inspired by GargulAutoRoll.
+## Author: popgozip
+## Version: 0.1.0-beta.1
+## Category: Loot
+## DefaultState: enabled
+## IconTexture: Interface\AddOns\ZipTrix_GroupLoot\Assets\logo-square
+## SavedVariables: ZipTrixGroupLootGlobalDB
+## SavedVariablesPerCharacter: ZipTrixGroupLootDB
+## OptionalDeps: EllesmereUI, EllesmereUIBlizzardSkin, DarkMode, ZipTrix_Forever, ForeverDungeonJournal, GearQuestForever, Gargul, Gargul_ItemData, AtlasLoot, ElvUI, LibStub, CallbackHandler-1.0, LibDataBroker-1.1, LibDBIcon-1.0
+
+Core\Utils.lua
+Core\Database.lua
+Core\Presets.lua
+
+Data\ClassicItems.lua
+Data\Tokens.lua
+Data\Importers.lua
+
+Modules\RollEngine.lua
+Modules\Search.lua
+Modules\GearQuestSync.lua
+Modules\Skinning.lua
+Modules\Interface.lua
+Modules\Dialogs.lua
+Modules\Minimap.lua
+Modules\Commands.lua
+
+ZipTrix_GroupLoot.lua
