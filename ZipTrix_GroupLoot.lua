@@ -139,6 +139,7 @@ function ZTGL:PrintHelp()
     print("  |cff00ff00/auto import|r / |cff00ff00export|r — Open Import / Export dialog")
     print("  |cff00ff00/auto skin <auto|darkmode|ellesmere|elvui|blizzard>|r — Choose skin mode")
     print("  |cff00ff00/auto minimap|r — Toggle minimap button")
+    print("  |cff00ff00/auto ledger [winners|pass|lock|clear|autohide|quiet|test]|r — Open/configure Floating LootLedger")
     print("  |cff00ff00/auto options|r — Open AddOn Settings panel")
     print("  |cff00ff00/auto test|r — Show database & skinning diagnostics")
 end
@@ -163,6 +164,7 @@ eventFrame:SetScript("OnEvent", function(_, event, arg1, arg2, ...)
         if arg1 == ADDON_NAME then
             ZTGL.DB:Initialize()
             ZTGL.Interface:Initialize()
+            if ZTGL.LootLedger then ZTGL.LootLedger:Initialize() end
             ZTGL.Dialogs:InitializeSettingsPanel()
             eventFrame:UnregisterEvent("ADDON_LOADED")
         end

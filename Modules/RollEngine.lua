@@ -91,7 +91,9 @@ function RollEngine:OnStartLootRoll(rollID)
     end
 
     local delay = GetRollDelay()
-    Utils:Print(string.format("Group Loot: Rolling %s on %s", actionLabel, itemLink))
+    if not (ZTGL.LootLedger and ZTGL.LootLedger:ShouldSilenceAutoRollChat()) then
+        Utils:Print(string.format("Group Loot: Rolling %s on %s", actionLabel, itemLink))
+    end
 
     C_Timer.After(delay, function()
         if not IsMasterEnabled() or not charDB.groupLootEnabled then return end
@@ -170,7 +172,9 @@ function RollEngine:HandleGargulRollCall(message)
     self.recentChatRolls[itemId] = now
 
     if rule == Utils.ROLL.PASS then
-        Utils:Print("Gargul Chat: Passing on " .. itemLink)
+        if not (ZTGL.LootLedger and ZTGL.LootLedger:ShouldSilenceAutoRollChat()) then
+            Utils:Print("Gargul Chat: Passing on " .. itemLink)
+        end
         return
     end
 
@@ -183,15 +187,20 @@ function RollEngine:HandleGargulRollCall(message)
     end
 
     local delay = math.max(0.5, GetRollDelay())
+    local quiet = ZTGL.LootLedger and ZTGL.LootLedger:ShouldSilenceAutoRollChat()
     if rule == Utils.ROLL.MS then
-        Utils:Print("Gargul Chat: Rolling |cff00ff00MS (1-100)|r for " .. itemLink)
+        if not quiet then
+            Utils:Print("Gargul Chat: Rolling |cff00ff00MS (1-100)|r for " .. itemLink)
+        end
         C_Timer.After(delay, function()
             if IsMasterEnabled() and charDB.gargulChatEnabled then
                 RandomRoll(1, 100)
             end
         end)
     elseif rule == Utils.ROLL.OS then
-        Utils:Print("Gargul Chat: Rolling |cffffd100OS (1-99)|r for " .. itemLink)
+        if not quiet then
+            Utils:Print("Gargul Chat: Rolling |cffffd100OS (1-99)|r for " .. itemLink)
+        end
         C_Timer.After(delay, function()
             if IsMasterEnabled() and charDB.gargulChatEnabled then
                 RandomRoll(1, 99)

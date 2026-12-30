@@ -19,6 +19,7 @@ Data\Tokens.lua
 Data\Importers.lua
 
 Modules\RollEngine.lua
+Modules\LootLedger.lua
 Modules\Search.lua
 Modules\GearQuestSync.lua
 Modules\Skinning.lua

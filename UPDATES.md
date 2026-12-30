@@ -6,10 +6,18 @@ This document tracks test build releases, current Warcraft Forever (`1.60.1` / `
 
 ## Current Build Status — `v0.1.0-beta.1` (Test Build)
 
-**Release Date:** 2026-12-28
+**Last Updated:** 2026-12-30
 **Target Client:** Warcraft Forever (`1.60.1` / Interface `16001`)
 
-### What's Included in `v0.1.0-beta.1`
+### Latest Additions (2026-12-29 – 2026-12-30)
+- **Floating LootLedger (`Modules/LootLedger.lua`, `Modules/Interface.lua`, `Modules/Dialogs.lua`, `Modules/Commands.lua`, `Modules/RollEngine.lua`, `Core/Database.lua`):**
+  - Added a draggable, resizable, scrollable floating **LootLedger** window tracking both Blizzard Group Loot rolls (`Need`, `Greed`, `Disenchant`, `Pass`, and winners marked with `<<`) and Gargul Raid Chat rolls (`/roll 1-100` MS, `/roll 1-99` OS, and Awards) with class-colored player names.
+  - Persists recent roll history across `/reload` in `ZipTrixGroupLootDB.ledger.history`.
+  - Added a **`Ledger`** toggle button in the main window header plus dedicated LootLedger settings in the Options panel: **Enable Floating LootLedger**, **Winners Only Filter**, **Show Pass Rolls**, **Auto-Hide Floating Window When Idle (45s)**, **Silence Auto-Roll Chat Lines When LootLedger Is Active**, **Toggle LootLedger**, and **Test Ledger** preview.
+  - Added `/auto ledger [winners|pass|lock|clear|autohide|quiet|test]` slash commands.
+  - Integrated `ShouldSilenceAutoRollChat()` into `Modules/RollEngine.lua` so automated Group Loot and Gargul roll chat prints can stay quiet while LootLedger is active.
+
+### Core Features in `v0.1.0-beta.1`
 - **Dual Auto-Roll Engine (`Modules/RollEngine.lua`):**
   - Automated Blizzard Group Loot (`START_LOOT_ROLL`) rolling for `MS/Need`, `OS/Greed`, and `PASS` rules with configurable roll delay and Class Safety guards.
   - Automated Gargul Raid Chat (`CHAT_MSG_RAID*`) `/roll 1-100` (MS) and `/roll 1-99` (OS) responses with duplicate-call debouncing and automatic switch to `PASS` upon winning/looting an item.
@@ -45,6 +53,6 @@ This document tracks test build releases, current Warcraft Forever (`1.60.1` / `
 - [ ] **Boss Name Filtering:** Allow searching by boss name (e.g., `ragnaros`, `rend`) in addition to dungeon and item names.
 
 ### Road to `v1.0.0`
+- [x] **Roll History Log (Floating LootLedger):** Scrollable session log of Group Loot & Gargul rolls and winners with `/reload` persistence, filters, and idle auto-hide.
 - [ ] **Per-Section Bulk Actions:** Quickly set all items in a specific dungeon/raid section to `MS`, `OS`, or `PASS`.
-- [ ] **Roll History Log:** Compact session log of recent automated Need/Greed/Pass actions for easy raid verification.
 - [ ] **Warcraft Forever Content Sync:** Keep built-in priority order, boss shorteners, and token reward mappings updated alongside new Forever raids and dungeons.

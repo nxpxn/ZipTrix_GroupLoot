@@ -162,6 +162,43 @@ SlashCmdList["ZIPTRIXGROUPLOOT"] = function(msg)
         return
     end
 
+    if cmd == "ledger" or cmd == "lootledger" or cmd == "ll" then
+        if not ZTGL.LootLedger then return end
+        local sub = rest:lower()
+        if sub == "" or sub == "toggle" then
+            ZTGL.LootLedger:Toggle()
+            if ZTGL.Interface then ZTGL.Interface:RefreshHeaderControls() end
+        elseif sub == "show" or sub == "open" then
+            ZTGL.LootLedger:Show()
+            if ZTGL.Interface then ZTGL.Interface:RefreshHeaderControls() end
+        elseif sub == "hide" or sub == "close" then
+            ZTGL.LootLedger:Hide()
+            if ZTGL.Interface then ZTGL.Interface:RefreshHeaderControls() end
+        elseif sub == "winners" or sub == "win" or sub == "winnersonly" then
+            ZTGL.LootLedger:ToggleWinnersOnly()
+        elseif sub == "pass" or sub == "passes" then
+            ZTGL.LootLedger:ToggleShowPasses()
+        elseif sub == "lock" or sub == "unlock" then
+            ZTGL.LootLedger:ToggleLock()
+        elseif sub == "clear" or sub == "reset" then
+            ZTGL.LootLedger:ClearHistory()
+        elseif sub == "autohide" or sub == "idle" then
+            ZTGL.LootLedger:ToggleAutoHide()
+        elseif sub == "quiet" or sub == "silence" then
+            local ldb = ZTGL.LootLedger:GetDB()
+            if ldb then
+                ldb.quietAutoRollChat = not ldb.quietAutoRollChat
+                Utils:Print("Silence Auto-Roll chat lines when Ledger is active: " .. (ldb.quietAutoRollChat and "|cff00ff00Enabled|r" or "|cffA9A9A9Disabled|r"))
+            end
+        elseif sub == "test" or sub == "demo" then
+            ZTGL.LootLedger:RunTestDemo()
+            if ZTGL.Interface then ZTGL.Interface:RefreshHeaderControls() end
+        else
+            Utils:Print("LootLedger commands: /auto ledger [show|hide|winners|pass|lock|clear|autohide|quiet|test]")
+        end
+        return
+    end
+
     if cmd == "skin" then
         local valid = { auto = true, darkmode = true, ellesmere = true, elvui = true, blizzard = true }
         local target = rest:lower()

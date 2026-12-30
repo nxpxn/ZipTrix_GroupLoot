@@ -38,6 +38,9 @@ git clone https://github.com/nxpxn/ZipTrix_GroupLoot.git
 - **Class-Safe Profiles & GearQuestForever Wishlists:**
   - Shared profile library (`ZipTrixGroupLootGlobalDB`) with per-character active profile selection, class-safety roll guards, and shareable `ZTGL1` Import/Export strings.
   - Import any of the **33 Warcraft Forever Class/Spec wishlists** from live **GearQuestForever** (or packaged presets) with a one-click **`Update`** button that preserves your `PASS` rules.
+- **Floating LootLedger (`Modules/LootLedger.lua`):**
+  - Draggable, scrollable floating roll tracker for both Blizzard Group Loot rolls and Gargul Raid Chat rolls, highlighting winners (`<<`) with class-colored player names and `/reload` history persistence.
+  - Configurable **Winners Only** filter, **Show Passes** toggle, **Auto-Hide When Idle (45s)**, **Quiet Auto-Roll Chat** mode, main-window **`Ledger`** button, and `/auto ledger test` preview.
 - **Universal Skinning Support:**
   - Automatically adapts to **EllesmereUI**, **ElvUI**, **DarkMode**, or **Blizzard Default** (selectable in Options or via `/auto skin`), plus a public `ZipTrixGroupLoot.SkinAPI` hook.
 
@@ -62,6 +65,7 @@ Aliases: `/auto`, `/zta`, `/al`, `/za`, `/zip`, `/ztgl`
 | `/auto import` \| `export` | Open the Import / Export dialog |
 | `/auto skin <auto\|darkmode\|ellesmere\|elvui\|blizzard>` | Choose skinning provider |
 | `/auto minimap` | Toggle minimap icon |
+| `/auto ledger [winners\|pass\|lock\|clear\|autohide\|quiet\|test]` | Open or configure the Floating LootLedger window |
 | `/auto options` | Open AddOn Settings panel |
 | `/auto test` | Print database, mode, and skinning diagnostics |
 

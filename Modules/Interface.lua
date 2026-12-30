@@ -982,6 +982,10 @@ function Interface:RefreshHeaderControls()
     if self.autoConfirmBoPCheck then
         self.autoConfirmBoPCheck:SetChecked(charDB.autoConfirmBoP == true)
     end
+    if self.ledgerButton and ZTGL.LootLedger then
+        local shown = ZTGL.LootLedger.frame and ZTGL.LootLedger.frame:IsShown()
+        self.ledgerButton:SetText(shown and "|cff00ff88Ledger|r" or "Ledger")
+    end
 end
 
 -- ==========================================
@@ -1367,6 +1371,27 @@ function Interface:Initialize()
         end
     )
     self.autoConfirmBoPCheck = autoConfirmBoPCheck
+
+    local ledgerBtn = CreateFrame("Button", "ZipTrixGroupLootLedgerBtn", frame, "UIPanelButtonTemplate")
+    ledgerBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -12, -79)
+    ledgerBtn:SetSize(64, 20)
+    ledgerBtn:SetText("Ledger")
+    ledgerBtn:SetScript("OnClick", function()
+        if ZTGL.LootLedger then
+            ZTGL.LootLedger:Toggle()
+            Interface:RefreshHeaderControls()
+        end
+    end)
+    ledgerBtn:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(ZTGL.COLOR .. "Floating LootLedger|r")
+        GameTooltip:AddLine("Open or hide the floating scrollable LootLedger window showing Group Loot & Gargul rolls and winners (<<).", 0.9, 0.9, 0.9, true)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Tip: Use |cff00ff00/auto ledger test|r to preview.", 0.7, 0.85, 0.7)
+        GameTooltip:Show()
+    end)
+    ledgerBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    self.ledgerButton = RegisterWidget("buttons", ledgerBtn)
 
     -- ==========================================
     -- Row 3: Search / Item ID / Drop Input Box + Add Button

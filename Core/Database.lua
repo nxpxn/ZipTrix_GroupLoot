@@ -25,6 +25,24 @@ local CHAR_DEFAULTS = {
     height = 450,
     bankItems = {},
     collapsedSections = {},
+    ledger = {
+        enabled = true,
+        visible = false,
+        winnersOnly = false,
+        showPasses = false,
+        autoHideIdle = false,
+        idleTimeout = 45,
+        locked = false,
+        quietAutoRollChat = true,
+        maxItems = 50,
+        width = 320,
+        height = 260,
+        point = "RIGHT",
+        relPoint = "RIGHT",
+        x = -40,
+        y = 0,
+        history = {},
+    },
 }
 
 local function CopyDefaults(dst, src)

@@ -711,23 +711,67 @@ function Dialogs:InitializeSettingsPanel()
         return cb
     end
 
-    local c1 = AddOptionCheck(subtitle, -18, "enabled", "Master Auto-Roll Enabled", "Enable or disable all automatic rolling.", function(v)
+    local c1 = AddOptionCheck(subtitle, -12, "enabled", "Master Auto-Roll Enabled", "Enable or disable all automatic rolling.", function(v)
         if v then ZTGL:EnableRollListener(true) else ZTGL:DisableRollListener(true) end
     end)
-    local c2 = AddOptionCheck(c1, -4, "groupLootEnabled", "Blizzard Group Loot Popups (START_LOOT_ROLL)", "Automatically Need, Greed, or Pass on Group Loot windows matching your active profile.")
-    local c2b = AddOptionCheck(c2, -4, "autoGreedUnlisted", "Auto-Greed Unlisted Items (Group Loot)", "Automatically rolls Greed on Group Loot items not in your active profile (requires Master & Group Loot enabled).")
-    local c3 = AddOptionCheck(c2b, -4, "gargulChatEnabled", "Gargul Raid Chat Rolls (/roll 100 & /roll 99)", "Listen to Raid / Raid Leader / Raid Warning messages for Gargul roll calls.")
-    local c4 = AddOptionCheck(c3, -4, "autoConfirmBoP", "Auto-Confirm Bind on Pickup ('This item will bind to you...')", "Automatically selects Yes on Bind on Pickup confirmation popups for Group Loot rolls and BoP looting.")
-    local c5 = AddOptionCheck(c4, -4, "autoPassOnWin", "Auto-Switch Won Items to PASS", "Automatically sets an item rule to PASS once you win or receive the item.")
-    local c6 = AddOptionCheck(c5, -4, "classSafetyWarn", "Class Safety Warning on Add / Drag-and-Drop", "Warns and defaults to PASS when you drop or add an item restricted to another class.")
-    local c7 = AddOptionCheck(c6, -4, "classSafetyBlockRoll", "Class Safety Roll Guard (Block Cross-Class Need/MS)", "Prevents auto-rolling Need/MS on items explicitly restricted to another class.")
-    local c8 = AddOptionCheck(c7, -4, "autoImportEnabled", "Auto-Import Loot Database (ForeverDungeonJournal + Classic Raids)", "Index Warcraft Forever & Classic dungeon/raid loot for search and grouping. Uncheck for Manual-Only mode.", function()
+    local c2 = AddOptionCheck(c1, -2, "groupLootEnabled", "Blizzard Group Loot Popups (START_LOOT_ROLL)", "Automatically Need, Greed, or Pass on Group Loot windows matching your active profile.")
+    local c2b = AddOptionCheck(c2, -2, "autoGreedUnlisted", "Auto-Greed Unlisted Items (Group Loot)", "Automatically rolls Greed on Group Loot items not in your active profile (requires Master & Group Loot enabled).")
+    local c3 = AddOptionCheck(c2b, -2, "gargulChatEnabled", "Gargul Raid Chat Rolls (/roll 100 & /roll 99)", "Listen to Raid / Raid Leader / Raid Warning messages for Gargul roll calls.")
+    local c4 = AddOptionCheck(c3, -2, "autoConfirmBoP", "Auto-Confirm Bind on Pickup ('This item will bind to you...')", "Automatically selects Yes on Bind on Pickup confirmation popups for Group Loot rolls and BoP looting.")
+    local c5 = AddOptionCheck(c4, -2, "autoPassOnWin", "Auto-Switch Won Items to PASS", "Automatically sets an item rule to PASS once you win or receive the item.")
+    local c6 = AddOptionCheck(c5, -2, "classSafetyWarn", "Class Safety Warning on Add / Drag-and-Drop", "Warns and defaults to PASS when you drop or add an item restricted to another class.")
+    local c7 = AddOptionCheck(c6, -2, "classSafetyBlockRoll", "Class Safety Roll Guard (Block Cross-Class Need/MS)", "Prevents auto-rolling Need/MS on items explicitly restricted to another class.")
+    local c8 = AddOptionCheck(c7, -2, "autoImportEnabled", "Auto-Import Loot Database (ForeverDungeonJournal + Classic Raids)", "Index Warcraft Forever & Classic dungeon/raid loot for search and grouping. Uncheck for Manual-Only mode.", function()
         if ZTGL.Importers then ZTGL.Importers:Reinitialize() end
     end)
 
+    -- LootLedger Options Subsection
+    local ledgerHeader = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    ledgerHeader:SetPoint("TOPLEFT", c8, "BOTTOMLEFT", 0, -10)
+    ledgerHeader:SetText(ZTGL.COLOR .. "LootLedger|r (Floating Scrollable Roll Window)")
+
+    local ledgerChecks = {}
+    local function AddLedgerCheck(anchor, yOff, ledgerKey, label, desc, callback)
+        local cb = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+        cb:SetSize(22, 22)
+        cb:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, yOff)
+        local text = cb.Text or cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        text:ClearAllPoints()
+        text:SetPoint("LEFT", cb, "RIGHT", 6, 0)
+        text:SetText(label)
+        cb.Text = text
+        cb.ledgerKey = ledgerKey
+        cb:SetScript("OnClick", function(self)
+            local val = self:GetChecked() and true or false
+            local ldb = ZTGL.LootLedger and ZTGL.LootLedger:GetDB()
+            if ldb then
+                ldb[ledgerKey] = val
+                if callback then callback(val) end
+                if ZTGL.LootLedger then ZTGL.LootLedger:Render() end
+            end
+        end)
+        cb:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:AddLine(label, 1, 0.82, 0)
+            GameTooltip:AddLine(desc, 0.9, 0.9, 0.9, true)
+            GameTooltip:Show()
+        end)
+        cb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        table.insert(ledgerChecks, cb)
+        return cb
+    end
+
+    local l1 = AddLedgerCheck(ledgerHeader, -6, "enabled", "Enable Floating LootLedger (Group Loot + Gargul Rolls)", "Tracks rolled items, roll values, and winners (<<) in a scrollable floating window. History persists across /reload.", function(v)
+        if ZTGL.LootLedger then ZTGL.LootLedger:SetEnabled(v) end
+    end)
+    local l2 = AddLedgerCheck(l1, -1, "winnersOnly", "Winners Only Filter (Hide Non-Winning Rolls)", "Only display winning rolls (marked with <<) in the LootLedger window.")
+    local l3 = AddLedgerCheck(l2, -1, "showPasses", "Show Pass Rolls in Ledger", "Include Pass entries alongside Need, Greed, and Disenchant rolls.")
+    local l4 = AddLedgerCheck(l3, -1, "autoHideIdle", "Auto-Hide Floating Window When Idle (45s)", "Automatically hides the LootLedger after 45 seconds of no roll activity (pauses while hovered) and re-shows on the next roll.")
+    local l5 = AddLedgerCheck(l4, -1, "quietAutoRollChat", "Silence Auto-Roll Chat Lines When LootLedger Is Active", "Suppresses ZipTrix GroupLoot's own 'Rolling AUTO-GREED/NEED' chat prints while LootLedger is enabled (warnings still print).")
+
     -- Skin Mode Selector
     local skinLabel = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    skinLabel:SetPoint("TOPLEFT", c8, "BOTTOMLEFT", 0, -16)
+    skinLabel:SetPoint("TOPLEFT", l5, "BOTTOMLEFT", 0, -10)
     skinLabel:SetText("Interface Skinning Mode:")
 
     local SKIN_MODES = {
@@ -769,14 +813,30 @@ function Dialogs:InitializeSettingsPanel()
 
     -- Quick Action Buttons
     local openBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-    openBtn:SetSize(160, 24)
-    openBtn:SetPoint("TOPLEFT", skinBtn, "BOTTOMLEFT", 0, -16)
+    openBtn:SetSize(130, 24)
+    openBtn:SetPoint("TOPLEFT", skinBtn, "BOTTOMLEFT", 0, -12)
     openBtn:SetText("Open Main Window")
     openBtn:SetScript("OnClick", function() ZTGL:ToggleShow() end)
 
+    local ledgerToggleBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    ledgerToggleBtn:SetSize(124, 24)
+    ledgerToggleBtn:SetPoint("LEFT", openBtn, "RIGHT", 8, 0)
+    ledgerToggleBtn:SetText("Toggle LootLedger")
+    ledgerToggleBtn:SetScript("OnClick", function()
+        if ZTGL.LootLedger then ZTGL.LootLedger:Toggle() end
+    end)
+
+    local ledgerTestBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    ledgerTestBtn:SetSize(96, 24)
+    ledgerTestBtn:SetPoint("LEFT", ledgerToggleBtn, "RIGHT", 8, 0)
+    ledgerTestBtn:SetText("Test Ledger")
+    ledgerTestBtn:SetScript("OnClick", function()
+        if ZTGL.LootLedger then ZTGL.LootLedger:RunTestDemo() end
+    end)
+
     local minimapBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-    minimapBtn:SetSize(160, 24)
-    minimapBtn:SetPoint("LEFT", openBtn, "RIGHT", 10, 0)
+    minimapBtn:SetSize(130, 24)
+    minimapBtn:SetPoint("LEFT", ledgerTestBtn, "RIGHT", 8, 0)
     minimapBtn:SetText("Toggle Minimap Icon")
     minimapBtn:SetScript("OnClick", function()
         if ZTGL.Minimap then ZTGL.Minimap:Toggle() end
@@ -786,6 +846,12 @@ function Dialogs:InitializeSettingsPanel()
         local charDB = ZTGL.DB:GetCharDB()
         for _, cb in ipairs(checkboxes) do
             cb:SetChecked(charDB[cb.dbKey] == true)
+        end
+        local ldb = ZTGL.LootLedger and ZTGL.LootLedger:GetDB()
+        if ldb then
+            for _, cb in ipairs(ledgerChecks) do
+                cb:SetChecked(ldb[cb.ledgerKey] == true)
+            end
         end
         RefreshSkinLabel()
     end)
