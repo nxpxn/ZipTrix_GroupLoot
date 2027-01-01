@@ -6,10 +6,24 @@ This document tracks test build releases, current Warcraft Forever (`1.60.1` / `
 
 ## Current Build Status — `v0.1.0-beta.1` (Test Build)
 
-**Last Updated:** 2026-12-30
+**Last Updated:** 2027-01-01
 **Target Client:** Warcraft Forever (`1.60.1` / Interface `16001`)
 
-### Latest Additions (2026-12-29 – 2026-12-30)
+### Latest Additions (2026-12-31 – 2027-01-01)
+- **LootLedger Skinning, 3-Band Layout & Visual Polish (`Modules/LootLedger.lua`, `Modules/Skinning.lua`, `Modules/Dialogs.lua`, `Assets/lock-locked.tga`, `Assets/lock-unlocked.tga`):**
+  - Integrated **LootLedger** into the addon's Universal Skinning Hub (`EllesmereUI > ElvUI > DarkMode > Blizzard Default`), including live accent updates via `EllesmereUI` `S.OnLooksChanged` and slim 4px house scrollbar styling for legacy `UIPanelScrollBarTemplate` sliders under EllesmereUI.
+  - Upgraded LootLedger from `ScrollingMessageFrame` to a real `UIPanelScrollFrameTemplate` with pooled clickable item rows (`S.SquareIcon`), native tooltips/Shift-click linking, and real texture hairline dividers matched to each active skin (accent hairline for EllesmereUI, border color for ElvUI, muted grey for DarkMode, `Options_HorizontalDivider` atlas for Blizzard Default).
+  - Adopted EllesmereUI's non-overlapping 3-band layout (`25px` header bar → dedicated scroll body → `28px` footer bar via `S.Shell` `bottomBar`), eliminating all button/close/scrollbar overlaps across all four skins.
+  - Styled header with a single-color yellow **`LootLedger`** title and a dedicated **Lock / Unlock icon** to the left of the Close (`X`) button (white unlocked padlock when unlocked, yellow locked padlock when locked; removed `[Locked]` title text).
+  - Replaced boxed footer buttons with borderless, transparent EllesmereUI option-bar style text buttons (**`Win`**, **`Pass`**, **`Log`**, **`Clr`**) — white when available, yellow with a 2px underline when active, and muted grey when filtered out.
+- **Persistent 90-Day GroupLoot Log (`Core/Database.lua`, `Modules/LootLedger.lua`, `Modules/Commands.lua`):**
+  - Added a **`Log`** button (left of **`Clr`**) and `/auto log` / `/auto ledger log` commands opening a lazily-built, paginated (25 items/page), searchable **LootLedger Log** window.
+  - Persists Dungeon & Open World Blizzard Group Loot rolls in `ZipTrixGroupLootDB.ledgerLog` (completely separate from live session `Clr` and without interfering with Gargul raid rolling), using compact storage with automatic 90-day / 500-entry pruning for minimal RAM usage.
+  - Includes timestamp + dungeon/zone tags, item/winner/zone live search, `Win` / `Pass` filters, pagination (`< Prev` / `Next >`), and a confirmation-protected `Clr Log` action.
+- **Warcraft Forever Loot Parser Fix (`Modules/LootLedger.lua`):**
+  - Fixed numeric `|HlootHistory:%d|h[Loot]|h` IDs (e.g., `11157344` / `383427330`) being misparsed as winner names or roll values by stripping `|HlootHistory:...` wrappers from both compiled GlobalStrings and incoming `CHAT_MSG_LOOT` lines, extracting player names and rolls semantically, and sanitizing legacy corrupted entries on login.
+
+### Previous Additions (2026-12-29 – 2026-12-30)
 - **Floating LootLedger (`Modules/LootLedger.lua`, `Modules/Interface.lua`, `Modules/Dialogs.lua`, `Modules/Commands.lua`, `Modules/RollEngine.lua`, `Core/Database.lua`):**
   - Added a draggable, resizable, scrollable floating **LootLedger** window tracking both Blizzard Group Loot rolls (`Need`, `Greed`, `Disenchant`, `Pass`, and winners marked with `<<`) and Gargul Raid Chat rolls (`/roll 1-100` MS, `/roll 1-99` OS, and Awards) with class-colored player names.
   - Persists recent roll history across `/reload` in `ZipTrixGroupLootDB.ledger.history`.

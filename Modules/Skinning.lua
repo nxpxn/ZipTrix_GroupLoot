@@ -175,8 +175,10 @@ local function ApplyDarkModeToObject(obj, r, g, b, a, desat, depth)
         if okReg and regions then
             for _, reg in ipairs(regions) do
                 if reg and reg.IsObjectType and reg:IsObjectType("Texture") then
-                    -- Never darken our own ZipTrix logo texture
-                    if not (ZTGL.Interface and reg == ZTGL.Interface.logo) then
+                    -- Never darken our own ZipTrix logo textures
+                    local isLogo = (ZTGL.Interface and reg == ZTGL.Interface.logo)
+                        or (ZTGL.LootLedger and reg == ZTGL.LootLedger.logo)
+                    if not isLogo then
                         ApplyDarkModeTexture(reg, r, g, b, a, desat)
                     end
                 end
@@ -227,15 +229,71 @@ function Skinning:RefreshDarkMode()
             ApplyDarkModeToObject(obj, r, g, b, a, desat, 0)
         end
     end
+    if ZTGL.LootLedger and ZTGL.LootLedger.OnSkinApplied then
+        ZTGL.LootLedger:OnSkinApplied(self.activeProvider)
+    end
 end
 
 -- ==========================================
 -- 2. EllesmereUI Skinning Primitives (API v4)
 -- ==========================================
+local function SkinLegacyScrollBarForEllesmere(sb)
+    if not sb or sb.ztgl_euiSlimScroll then return end
+    -- MinimalScrollBar has .Track and is already handled by S.ScrollBar
+    if sb.Track then return end
+    sb.ztgl_euiSlimScroll = true
+
+    local sbn = (sb.GetName and sb:GetName()) or ""
+    for _, suffix in ipairs({ "ScrollUpButton", "ScrollDownButton" }) do
+        local b = sb[suffix] or (sbn ~= "" and _G[sbn .. suffix])
+        if b then
+            for _, g in ipairs({ "GetNormalTexture", "GetPushedTexture", "GetDisabledTexture", "GetHighlightTexture" }) do
+                local t = b[g] and b[g](b)
+                if t and t.SetAlpha then t:SetAlpha(0) end
+            end
+            if b.GetRegions then
+                local okReg, regs = pcall(function() return { b:GetRegions() } end)
+                if okReg and regs then
+                    for _, r in ipairs(regs) do
+                        if r and r.IsObjectType and r:IsObjectType("Texture") then
+                            r:SetAlpha(0)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local thumb = sb.ThumbTexture or (sb.GetThumbTexture and sb:GetThumbTexture())
+    if sb.GetRegions then
+        local okReg, regs = pcall(function() return { sb:GetRegions() } end)
+        if okReg and regs then
+            for _, r in ipairs(regs) do
+                if r and r ~= thumb and r.IsObjectType and r:IsObjectType("Texture") then
+                    r:SetAlpha(0)
+                end
+            end
+        end
+    end
+    if thumb then
+        thumb:SetTexture("Interface\\Buttons\\WHITE8X8")
+        thumb:SetVertexColor(1, 1, 1, 0.32)
+        thumb:SetWidth(4)
+        if sb.HookScript then
+            sb:HookScript("OnEnter", function()
+                if thumb then thumb:SetVertexColor(1, 1, 1, 0.55) end
+            end)
+            sb:HookScript("OnLeave", function()
+                if thumb then thumb:SetVertexColor(1, 1, 1, 0.32) end
+            end)
+        end
+    end
+end
+
 local function SkinWidgetWithEllesmere(S, kind, obj)
     if not S or not obj then return end
     if kind == "frames" then
-        pcall(S.Shell, obj)
+        pcall(S.Shell, obj, obj.ztgl_shellOpts)
     elseif kind == "insets" then
         pcall(S.Inset, obj)
     elseif kind == "closeButtons" then
@@ -248,6 +306,7 @@ local function SkinWidgetWithEllesmere(S, kind, obj)
         pcall(S.Checkbox, obj)
     elseif kind == "scrollBars" then
         pcall(S.ScrollBar, obj)
+        SkinLegacyScrollBarForEllesmere(obj)
     elseif kind == "icons" and type(obj) == "table" and obj.texture then
         pcall(S.SquareIcon, obj.texture, obj.parent)
     elseif kind == "fontStrings" then
@@ -278,6 +337,17 @@ if _G.EllesmereUI and type(_G.EllesmereUI.RegisterSkin) == "function" then
             Skinning.activeProvider = "ellesmere"
             RestoreDarkModeTextures()
             ApplyEllesmereAll()
+            if ZTGL.LootLedger and ZTGL.LootLedger.OnSkinApplied then
+                ZTGL.LootLedger:OnSkinApplied(Skinning.activeProvider)
+            end
+        end
+        if S and S.OnLooksChanged and not Skinning.euiLooksHooked then
+            Skinning.euiLooksHooked = true
+            pcall(S.OnLooksChanged, function()
+                if Skinning.activeProvider == "ellesmere" and ZTGL.LootLedger and ZTGL.LootLedger.OnSkinApplied then
+                    ZTGL.LootLedger:OnSkinApplied(Skinning.activeProvider)
+                end
+            end)
         end
     end)
 end
@@ -360,6 +430,9 @@ function Skinning:ApplyActiveSkin(isManualSwitch)
     if mode == "blizzard" then
         RestoreDarkModeTextures()
         self.activeProvider = "blizzard"
+        if ZTGL.LootLedger and ZTGL.LootLedger.OnSkinApplied then
+            ZTGL.LootLedger:OnSkinApplied(self.activeProvider)
+        end
         return
     end
 
@@ -368,6 +441,9 @@ function Skinning:ApplyActiveSkin(isManualSwitch)
             RestoreDarkModeTextures()
             self.activeProvider = "ellesmere"
             ApplyEllesmereAll()
+            if ZTGL.LootLedger and ZTGL.LootLedger.OnSkinApplied then
+                ZTGL.LootLedger:OnSkinApplied(self.activeProvider)
+            end
         elseif isManualSwitch then
             Utils:Print("EllesmereUI Skin API is not active (enable third-party skinning in EllesmereUI options).")
         end
@@ -378,6 +454,9 @@ function Skinning:ApplyActiveSkin(isManualSwitch)
         if ApplyElvUIAll() then
             RestoreDarkModeTextures()
             self.activeProvider = "elvui"
+            if ZTGL.LootLedger and ZTGL.LootLedger.OnSkinApplied then
+                ZTGL.LootLedger:OnSkinApplied(self.activeProvider)
+            end
         elseif isManualSwitch then
             Utils:Print("ElvUI is not loaded.")
         end
@@ -402,8 +481,12 @@ function Skinning:ApplyActiveSkin(isManualSwitch)
     elseif IsDarkModeAvailable() then
         self.activeProvider = "darkmode"
         self:RefreshDarkMode()
+        return
     else
         RestoreDarkModeTextures()
         self.activeProvider = "blizzard"
+    end
+    if ZTGL.LootLedger and ZTGL.LootLedger.OnSkinApplied then
+        ZTGL.LootLedger:OnSkinApplied(self.activeProvider)
     end
 end

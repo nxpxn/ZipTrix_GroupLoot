@@ -182,6 +182,8 @@ SlashCmdList["ZIPTRIXGROUPLOOT"] = function(msg)
             ZTGL.LootLedger:ToggleLock()
         elseif sub == "clear" or sub == "reset" then
             ZTGL.LootLedger:ClearHistory()
+        elseif sub == "log" or sub == "history" then
+            ZTGL.LootLedger:ToggleLog()
         elseif sub == "autohide" or sub == "idle" then
             ZTGL.LootLedger:ToggleAutoHide()
         elseif sub == "quiet" or sub == "silence" then
@@ -194,8 +196,13 @@ SlashCmdList["ZIPTRIXGROUPLOOT"] = function(msg)
             ZTGL.LootLedger:RunTestDemo()
             if ZTGL.Interface then ZTGL.Interface:RefreshHeaderControls() end
         else
-            Utils:Print("LootLedger commands: /auto ledger [show|hide|winners|pass|lock|clear|autohide|quiet|test]")
+            Utils:Print("LootLedger commands: /auto ledger [show|hide|log|winners|pass|lock|clear|autohide|quiet|test]")
         end
+        return
+    end
+
+    if cmd == "log" or cmd == "lootlog" then
+        if ZTGL.LootLedger then ZTGL.LootLedger:ToggleLog() end
         return
     end
 

@@ -769,10 +769,10 @@ function Dialogs:InitializeSettingsPanel()
     local l4 = AddLedgerCheck(l3, -1, "autoHideIdle", "Auto-Hide Floating Window When Idle (45s)", "Automatically hides the LootLedger after 45 seconds of no roll activity (pauses while hovered) and re-shows on the next roll.")
     local l5 = AddLedgerCheck(l4, -1, "quietAutoRollChat", "Silence Auto-Roll Chat Lines When LootLedger Is Active", "Suppresses ZipTrix GroupLoot's own 'Rolling AUTO-GREED/NEED' chat prints while LootLedger is enabled (warnings still print).")
 
-    -- Skin Mode Selector
+    -- Skin Mode Selector (applies to Main Window, Dialogs, and Floating LootLedger)
     local skinLabel = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
     skinLabel:SetPoint("TOPLEFT", l5, "BOTTOMLEFT", 0, -10)
-    skinLabel:SetText("Interface Skinning Mode:")
+    skinLabel:SetText("Interface Skinning Mode (Main Window & LootLedger):")
 
     local SKIN_MODES = {
         { id = "auto",      label = "Auto (EllesmereUI > ElvUI > DarkMode > Blizzard)" },

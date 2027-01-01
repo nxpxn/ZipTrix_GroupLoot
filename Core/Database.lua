@@ -43,6 +43,13 @@ local CHAR_DEFAULTS = {
         y = 0,
         history = {},
     },
+    ledgerLog = {
+        retentionDays = 90,
+        maxEntries = 500,
+        width = 430,
+        height = 380,
+        entries = {},
+    },
 }
 
 local function CopyDefaults(dst, src)

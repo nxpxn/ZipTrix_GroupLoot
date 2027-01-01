@@ -14,7 +14,11 @@ local issecretvalue = _G.issecretvalue or function() return false end
 local LootLedger = {
     initialized = false,
     frame = nil,
-    msgFrame = nil,
+    scrollFrame = nil,
+    scrollChild = nil,
+    headerPool = {},
+    linePool = {},
+    dividerPool = {},
     activeGargulSession = nil,
     activeGargulExpiresAt = 0,
     classCache = {},
@@ -26,7 +30,14 @@ local LootLedger = {
 ZTGL.LootLedger = LootLedger
 
 local MIN_WIDTH, MAX_WIDTH = 240, 560
-local MIN_HEIGHT, MAX_HEIGHT = 130, 520
+local MIN_HEIGHT, MAX_HEIGHT = 140, 520
+
+local function Reg(kind, obj)
+    if ZTGL.Interface and ZTGL.Interface.RegisterWidget then
+        return ZTGL.Interface.RegisterWidget(kind, obj)
+    end
+    return obj
+end
 
 -- ==========================================
 -- Safe String & Player Helpers
@@ -40,11 +51,22 @@ end
 local function StripRealm(name)
     if type(name) ~= "string" then return "" end
     local clean = name:gsub("|Hplayer:([^|]+)|h%[?([^%]|]+)%]?|h", "%2")
-    clean = clean:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    clean = clean:gsub("|HlootHistory:[^|]*|h.-|h:?", "")
+    clean = clean:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+    clean = clean:gsub("%s*%+.*$", "") -- strip "+ Role Bonus" suffix if present
     clean = Utils:Trim(clean)
     clean = clean:gsub("%.$", "")
     local short = clean:match("^([^%-]+)") or clean
     return Utils:Trim(short)
+end
+
+local function IsValidPlayerName(name)
+    if type(name) ~= "string" then return false end
+    local trimmed = Utils:Trim(name)
+    if trimmed == "" then return false end
+    if trimmed:find("|Hitem:", 1, true) or trimmed:find("|HlootHistory:", 1, true) then return false end
+    if trimmed:match("^%d+$") then return false end
+    return true
 end
 
 local function ResolveSelfName(rawName)
@@ -53,6 +75,14 @@ local function ResolveSelfName(rawName)
         return UnitName("player") or "You"
     end
     return clean
+end
+
+local function StripLootHistory(str)
+    if type(str) ~= "string" then return "" end
+    local out = str:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+    out = out:gsub("|HlootHistory:[^|]*|h.-|h:?", "")
+    out = out:gsub("^%s+", ""):gsub("%s+$", "")
+    return out
 end
 
 local function RefreshGroupClassCache()
@@ -155,12 +185,15 @@ end
 
 -- ==========================================
 -- Dynamic GlobalString Pattern Compiler
+--   Strips WoW color codes AND |HlootHistory:%d|h[Loot]|h wrappers (start or end)
+--   so 10.x+/Forever lootHistory IDs (e.g. 11157344 / 383427330) are never
+--   misread as player names or roll values.
 -- ==========================================
 local function CompileGlobalPattern(fmt)
     if type(fmt) ~= "string" or fmt == "" then return nil end
 
-    -- Strip WoW color codes inside format string so pattern matches both colored/uncolored variants
-    local stripped = fmt:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+    local stripped = StripLootHistory(fmt)
+    if stripped == "" then return nil end
 
     local argOrder = {}
     local autoIdx = 0
@@ -216,7 +249,33 @@ local function MatchCompiled(compiled, text)
     for i, argIdx in ipairs(compiled.order) do
         mapped[argIdx] = caps[i]
     end
-    return mapped
+    return mapped, caps
+end
+
+-- Extract (playerName, rollNumber) semantically from any GlobalString capture list,
+-- immune to positional reordering (%2$s/%3$s/%4$d) and immune to lootHistory IDs / item links.
+local function ExtractPlayerAndRoll(caps)
+    if not caps then return nil, nil end
+    local player, roll
+    for _, v in ipairs(caps) do
+        if type(v) == "string" and v ~= "" then
+            if v:find("|Hitem:", 1, true) or v:find("|HlootHistory:", 1, true) then
+                -- Item / lootHistory hyperlink: never a player or roll
+            elseif v:match("^%d+$") then
+                local n = tonumber(v)
+                -- Real loot rolls are 1..100 (or <= 1000 with role bonus); reject 7-10 digit IDs
+                if n and n <= 1000 and not roll then
+                    roll = n
+                end
+            elseif not player then
+                local candidate = ResolveSelfName(v)
+                if IsValidPlayerName(candidate) then
+                    player = candidate
+                end
+            end
+        end
+    end
+    return player, roll
 end
 
 -- Build compiled GlobalString matchers lazily once
@@ -275,26 +334,45 @@ function LootLedger:ParseGroupLootMessage(rawMsg)
     local itemLink, itemId = Utils:ExtractItemLink(msg)
     if not itemLink then return nil end
 
-    -- Create a plain version with color codes stripped outside the item link for reliable matching
-    local plain = msg:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[^:]+:", ""):gsub("|r", "")
+    -- Strip color codes & |HlootHistory:ID|h[Loot]|h wrappers (start or end) before matching
+    local plain = StripLootHistory(msg)
     local fbPlain = plain:gsub("^|T.-|t%s*", ""):gsub("^%[[^%]]+%]:?%s*", "")
+    fbPlain = Utils:Trim(fbPlain)
     local P = GetPatterns()
 
     -- 1. Winner (No-Spam variants with roll type & value first, because they are more specific than "%s won: %s")
-    local m
-    m = MatchCompiled(P.youWonNoSpamNeed, plain)
-    if m then return { kind = "won", rollType = "Need", roll = tonumber(m[1]), player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.youWonNoSpamGreed, plain)
-    if m then return { kind = "won", rollType = "Greed", roll = tonumber(m[1]), player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.youWonNoSpamDE, plain)
-    if m then return { kind = "won", rollType = "DE", roll = tonumber(m[1]), player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId } end
+    local m, caps
+    m, caps = MatchCompiled(P.youWonNoSpamNeed, plain)
+    if m then
+        local _, rollNum = ExtractPlayerAndRoll(caps)
+        return { kind = "won", rollType = "Need", roll = rollNum, player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId }
+    end
+    m, caps = MatchCompiled(P.youWonNoSpamGreed, plain)
+    if m then
+        local _, rollNum = ExtractPlayerAndRoll(caps)
+        return { kind = "won", rollType = "Greed", roll = rollNum, player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId }
+    end
+    m, caps = MatchCompiled(P.youWonNoSpamDE, plain)
+    if m then
+        local _, rollNum = ExtractPlayerAndRoll(caps)
+        return { kind = "won", rollType = "DE", roll = rollNum, player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId }
+    end
 
-    m = MatchCompiled(P.wonNoSpamNeed, plain)
-    if m then return { kind = "won", rollType = "Need", roll = tonumber(m[2]), player = ResolveSelfName(m[1]), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.wonNoSpamGreed, plain)
-    if m then return { kind = "won", rollType = "Greed", roll = tonumber(m[2]), player = ResolveSelfName(m[1]), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.wonNoSpamDE, plain)
-    if m then return { kind = "won", rollType = "DE", roll = tonumber(m[2]), player = ResolveSelfName(m[1]), itemLink = itemLink, itemId = itemId } end
+    m, caps = MatchCompiled(P.wonNoSpamNeed, plain)
+    if m then
+        local who, rollNum = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "won", rollType = "Need", roll = rollNum, player = who, itemLink = itemLink, itemId = itemId } end
+    end
+    m, caps = MatchCompiled(P.wonNoSpamGreed, plain)
+    if m then
+        local who, rollNum = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "won", rollType = "Greed", roll = rollNum, player = who, itemLink = itemLink, itemId = itemId } end
+    end
+    m, caps = MatchCompiled(P.wonNoSpamDE, plain)
+    if m then
+        local who, rollNum = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "won", rollType = "DE", roll = rollNum, player = who, itemLink = itemLink, itemId = itemId } end
+    end
 
     -- Helper for English fallback roll type tokens (Lua patterns do not support | alternation)
     local function NormalizeRollTypeWord(w)
@@ -310,39 +388,67 @@ function LootLedger:ParseGroupLootMessage(rawMsg)
     local fbWinner, fbType, fbRoll = fbPlain:match("^(.+)%s+won:%s+.+%(%s*(%a+)%s*%-%s*(%d+)%s*%)")
     local fbRt = NormalizeRollTypeWord(fbType)
     if fbWinner and fbRt and fbRoll then
-        return { kind = "won", rollType = fbRt, roll = tonumber(fbRoll), player = ResolveSelfName(fbWinner), itemLink = itemLink, itemId = itemId }
+        local who = ResolveSelfName(fbWinner)
+        local nRoll = tonumber(fbRoll)
+        if IsValidPlayerName(who) then
+            return { kind = "won", rollType = fbRt, roll = (nRoll and nRoll <= 1000) and nRoll or nil, player = who, itemLink = itemLink, itemId = itemId }
+        end
     end
 
     -- 2. Standard Roll Result Lines ("Need Roll - 10 for [Item] by Bill Nye" etc.)
-    m = MatchCompiled(P.rolledNeedBonus, plain) or MatchCompiled(P.rolledNeedMinQ, plain) or MatchCompiled(P.rolledNeed, plain)
-    if m then return { kind = "roll", rollType = "Need", roll = tonumber(m[1]), player = ResolveSelfName(m[3]), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.rolledGreed, plain)
-    if m then return { kind = "roll", rollType = "Greed", roll = tonumber(m[1]), player = ResolveSelfName(m[3]), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.rolledDE, plain)
-    if m then return { kind = "roll", rollType = "DE", roll = tonumber(m[1]), player = ResolveSelfName(m[3]), itemLink = itemLink, itemId = itemId } end
+    m, caps = MatchCompiled(P.rolledNeedBonus, plain)
+    if not m then m, caps = MatchCompiled(P.rolledNeedMinQ, plain) end
+    if not m then m, caps = MatchCompiled(P.rolledNeed, plain) end
+    if m then
+        local who, rollNum = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "roll", rollType = "Need", roll = rollNum, player = who, itemLink = itemLink, itemId = itemId } end
+    end
+    m, caps = MatchCompiled(P.rolledGreed, plain)
+    if m then
+        local who, rollNum = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "roll", rollType = "Greed", roll = rollNum, player = who, itemLink = itemLink, itemId = itemId } end
+    end
+    m, caps = MatchCompiled(P.rolledDE, plain)
+    if m then
+        local who, rollNum = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "roll", rollType = "DE", roll = rollNum, player = who, itemLink = itemLink, itemId = itemId } end
+    end
 
     -- English fallbacks for Roll Result Lines
     local rType, rNum, rPlayer = fbPlain:match("^(%a+)%s+Roll%s*%-%s*(%d+)%s+for%s+.+%s+by%s+(.+)$")
     local rRt = NormalizeRollTypeWord(rType)
     if rRt and rNum and rPlayer then
-        rPlayer = rPlayer:gsub("%s*%+.*$", "") -- strip "+ Role Bonus"
-        return { kind = "roll", rollType = rRt, roll = tonumber(rNum), player = ResolveSelfName(rPlayer), itemLink = itemLink, itemId = itemId }
+        local who = ResolveSelfName(rPlayer)
+        local nRoll = tonumber(rNum)
+        if IsValidPlayerName(who) then
+            return { kind = "roll", rollType = rRt, roll = (nRoll and nRoll <= 1000) and nRoll or nil, player = who, itemLink = itemLink, itemId = itemId }
+        end
     end
     local rPlayer2, rNum2, rType2 = fbPlain:match("^(.+)%s+rolled%s+(%d+)%s+%((%a+)%)%s+for%s+")
     local rRt2 = NormalizeRollTypeWord(rType2)
     if rPlayer2 and rNum2 and rRt2 then
-        return { kind = "roll", rollType = rRt2, roll = tonumber(rNum2), player = ResolveSelfName(rPlayer2), itemLink = itemLink, itemId = itemId }
+        local who = ResolveSelfName(rPlayer2)
+        local nRoll = tonumber(rNum2)
+        if IsValidPlayerName(who) then
+            return { kind = "roll", rollType = rRt2, roll = (nRoll and nRoll <= 1000) and nRoll or nil, player = who, itemLink = itemLink, itemId = itemId }
+        end
     end
 
     -- 3. Standard Winner Announcements ("You won: [Item]" / "Bill Nye won: [Item]")
-    m = MatchCompiled(P.youWon, plain)
+    m, caps = MatchCompiled(P.youWon, plain)
     if m then return { kind = "won", player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.won, plain)
-    if m then return { kind = "won", player = ResolveSelfName(m[1]), itemLink = itemLink, itemId = itemId } end
+    m, caps = MatchCompiled(P.won, plain)
+    if m then
+        local who = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "won", player = who, itemLink = itemLink, itemId = itemId } end
+    end
 
     local wonWho = fbPlain:match("^(.+)%s+won:%s+")
     if wonWho then
-        return { kind = "won", player = ResolveSelfName(wonWho), itemLink = itemLink, itemId = itemId }
+        local who = ResolveSelfName(wonWho)
+        if IsValidPlayerName(who) then
+            return { kind = "won", player = who, itemLink = itemLink, itemId = itemId }
+        end
     end
 
     -- 4. Everyone Passed
@@ -354,13 +460,19 @@ function LootLedger:ParseGroupLootMessage(rawMsg)
     if MatchCompiled(P.passedSelf, plain) or MatchCompiled(P.passedSelfAuto, plain) then
         return { kind = "pass", rollType = "Pass", player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId }
     end
-    m = MatchCompiled(P.passedAuto, plain) or MatchCompiled(P.passedAutoF, plain) or MatchCompiled(P.passed, plain)
+    m, caps = MatchCompiled(P.passedAuto, plain)
+    if not m then m, caps = MatchCompiled(P.passedAutoF, plain) end
+    if not m then m, caps = MatchCompiled(P.passed, plain) end
     if m then
-        return { kind = "pass", rollType = "Pass", player = ResolveSelfName(m[1]), itemLink = itemLink, itemId = itemId }
+        local who = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "pass", rollType = "Pass", player = who, itemLink = itemLink, itemId = itemId } end
     end
     local passWho = fbPlain:match("^(.+)%s+automatically passed on:") or fbPlain:match("^(.+)%s+passed on:")
     if passWho then
-        return { kind = "pass", rollType = "Pass", player = ResolveSelfName(passWho), itemLink = itemLink, itemId = itemId }
+        local who = ResolveSelfName(passWho)
+        if IsValidPlayerName(who) then
+            return { kind = "pass", rollType = "Pass", player = who, itemLink = itemLink, itemId = itemId }
+        end
     end
 
     -- 6. Roll Selections (before numbers resolve)
@@ -374,17 +486,29 @@ function LootLedger:ParseGroupLootMessage(rawMsg)
         return { kind = "choice", rollType = "DE", player = ResolveSelfName("You"), itemLink = itemLink, itemId = itemId }
     end
 
-    m = MatchCompiled(P.selectNeed, plain)
-    if m then return { kind = "choice", rollType = "Need", player = ResolveSelfName(m[1]), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.selectGreed, plain)
-    if m then return { kind = "choice", rollType = "Greed", player = ResolveSelfName(m[1]), itemLink = itemLink, itemId = itemId } end
-    m = MatchCompiled(P.selectDE, plain)
-    if m then return { kind = "choice", rollType = "DE", player = ResolveSelfName(m[1]), itemLink = itemLink, itemId = itemId } end
+    m, caps = MatchCompiled(P.selectNeed, plain)
+    if m then
+        local who = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "choice", rollType = "Need", player = who, itemLink = itemLink, itemId = itemId } end
+    end
+    m, caps = MatchCompiled(P.selectGreed, plain)
+    if m then
+        local who = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "choice", rollType = "Greed", player = who, itemLink = itemLink, itemId = itemId } end
+    end
+    m, caps = MatchCompiled(P.selectDE, plain)
+    if m then
+        local who = ExtractPlayerAndRoll(caps)
+        if who then return { kind = "choice", rollType = "DE", player = who, itemLink = itemLink, itemId = itemId } end
+    end
 
     local selWho, selType = fbPlain:match("^(.+)%s+has selected%s+(%a+)%s+for:")
     local selRt = NormalizeRollTypeWord(selType)
     if selWho and selRt then
-        return { kind = "choice", rollType = selRt, player = ResolveSelfName(selWho), itemLink = itemLink, itemId = itemId }
+        local who = ResolveSelfName(selWho)
+        if IsValidPlayerName(who) then
+            return { kind = "choice", rollType = selRt, player = who, itemLink = itemLink, itemId = itemId }
+        end
     end
     local selfSelType = fbPlain:match("^You%s+have selected%s+(%a+)%s+for:")
     local selfSelRt = NormalizeRollTypeWord(selfSelType)
@@ -510,6 +634,10 @@ end
 local function UpsertRollEntry(session, playerName, rollType, rollNum, isWinner)
     if not session or not playerName or playerName == "" then return end
     local short = StripRealm(playerName)
+    if not IsValidPlayerName(short) then return end
+    if rollNum ~= nil and (type(rollNum) ~= "number" or rollNum > 1000) then
+        rollNum = nil
+    end
     local key = short:lower()
     local classFile = LookupClassFile(short)
 
@@ -533,6 +661,164 @@ local function UpsertRollEntry(session, playerName, rollType, rollNum, isWinner)
     }
     table.insert(session.rolls, newEntry)
     return newEntry
+end
+
+-- Sanitize any legacy corrupted rows (numeric lootHistory IDs or itemLinks stored as player names)
+local function SanitizeHistory(db)
+    if not db or type(db.history) ~= "table" then return end
+    for i = #db.history, 1, -1 do
+        local s = db.history[i]
+        if type(s) == "table" then
+            if s.winner and not IsValidPlayerName(s.winner) then
+                s.winner = nil
+            end
+            if type(s.rolls) == "table" then
+                for j = #s.rolls, 1, -1 do
+                    local r = s.rolls[j]
+                    if type(r) ~= "table" or not IsValidPlayerName(r.shortName or r.player) then
+                        table.remove(s.rolls, j)
+                    elseif r.roll and (type(r.roll) ~= "number" or r.roll > 1000) then
+                        r.roll = nil
+                    end
+                end
+            end
+            if s.resolved and not s.allPassed and not s.winner and #(s.rolls or {}) == 0 then
+                table.remove(db.history, i)
+            end
+        end
+    end
+end
+
+-- ==========================================
+-- Persistent Historical GroupLoot Log (90-day / 500-entry capped, RAM-optimal)
+--   Records Blizzard Group Loot (dungeons & open world) ONLY; never touches Gargul.
+--   Stored in ZipTrixGroupLootDB.ledgerLog (separate from live LootLedger history
+--   so clicking Clr on LootLedger never erases the persistent log).
+-- ==========================================
+local ROLL_TYPE_TO_CODE = { Need = "N", Greed = "G", DE = "D", Pass = "P" }
+local CODE_TO_ROLL_TYPE = { N = "Need", G = "Greed", D = "DE", P = "Pass" }
+
+function LootLedger:GetLogDB()
+    local charDB = ZTGL.DB and ZTGL.DB:GetCharDB()
+    if not charDB then return nil end
+    charDB.ledgerLog = charDB.ledgerLog or {}
+    local ldb = charDB.ledgerLog
+    if type(ldb.retentionDays) ~= "number" or ldb.retentionDays < 1 then ldb.retentionDays = 90 end
+    if type(ldb.maxEntries) ~= "number" or ldb.maxEntries < 50 then ldb.maxEntries = 500 end
+    if type(ldb.entries) ~= "table" then ldb.entries = {} end
+    return ldb
+end
+
+function LootLedger:PruneLog(ldb)
+    ldb = ldb or self:GetLogDB()
+    if not ldb or type(ldb.entries) ~= "table" then return end
+    local entries = ldb.entries
+    local now = time and time() or 0
+    local maxAge = (ldb.retentionDays or 90) * 86400
+    local maxEntries = ldb.maxEntries or 500
+
+    if now > 0 and maxAge > 0 then
+        local cutoff = now - maxAge
+        local writeIdx = 1
+        for i = 1, #entries do
+            local e = entries[i]
+            if type(e) == "table" and (not e.t or e.t >= cutoff) then
+                if writeIdx ~= i then entries[writeIdx] = e end
+                writeIdx = writeIdx + 1
+            end
+        end
+        for i = writeIdx, #entries do
+            entries[i] = nil
+        end
+    end
+
+    if #entries > maxEntries then
+        local excess = #entries - maxEntries
+        for i = 1, maxEntries do
+            entries[i] = entries[i + excess]
+        end
+        for i = maxEntries + 1, #entries do
+            entries[i] = nil
+        end
+    end
+end
+
+local function BuildCompactRolls(rolls)
+    local out = {}
+    for _, r in ipairs(rolls or {}) do
+        local name = r.shortName or StripRealm(r.player)
+        if IsValidPlayerName(name) then
+            out[#out + 1] = {
+                name,
+                r.classFile or "",
+                ROLL_TYPE_TO_CODE[r.rollType] or "N",
+                (type(r.roll) == "number" and r.roll <= 1000) and r.roll or 0,
+                r.isWinner and 1 or 0,
+            }
+        end
+    end
+    return out
+end
+
+function LootLedger:RecordToPersistentLog(session)
+    if not session or session.source ~= "grouploot" then return end
+    if not session.resolved then return end
+    local ldb = self:GetLogDB()
+    if not ldb then return end
+
+    local winner = session.winner
+    if winner and not IsValidPlayerName(winner) then
+        winner = nil
+    end
+    local winnerClass = winner and LookupClassFile(winner) or nil
+    if not winnerClass and winner then
+        local wl = winner:lower()
+        for _, r in ipairs(session.rolls or {}) do
+            if r.shortName and r.shortName:lower() == wl and r.classFile then
+                winnerClass = r.classFile
+                break
+            end
+        end
+    end
+
+    local now = time and time() or (session.startedAt or 0)
+    local zone = (GetRealZoneText and GetRealZoneText()) or (GetZoneText and GetZoneText()) or ""
+    if zone == "" and session.zone then zone = session.zone end
+
+    local compactRolls = BuildCompactRolls(session.rolls)
+
+    -- Update in-place if this session was already logged (e.g., late roll message arriving after win)
+    if session._logEntry then
+        local e = session._logEntry
+        e.w = winner
+        e.wc = winnerClass
+        e.ap = session.allPassed and true or nil
+        e.r = compactRolls
+        if self.logFrame and self.logFrame:IsShown() then
+            self:RenderLog()
+        end
+        return
+    end
+
+    local entry = {
+        t = now,
+        z = zone,
+        id = session.itemId,
+        l = session.itemLink,
+        n = session.itemName,
+        ic = session.itemIcon,
+        w = winner,
+        wc = winnerClass,
+        ap = session.allPassed and true or nil,
+        r = compactRolls,
+    }
+    session._logEntry = entry
+    ldb.entries[#ldb.entries + 1] = entry
+    self:PruneLog(ldb)
+
+    if self.logFrame and self.logFrame:IsShown() then
+        self:RenderLog()
+    end
 end
 
 -- ==========================================
@@ -617,6 +903,9 @@ function LootLedger:OnLootMessage(rawMsg)
         local session = FindOrCreateSession(parsed.itemLink, parsed.itemId, "grouploot", parsed.player, nil)
         if session then
             UpsertRollEntry(session, parsed.player, parsed.rollType, parsed.roll, false)
+            if session.resolved then
+                self:RecordToPersistentLog(session)
+            end
             self:NoteActivity(true)
             self:Render()
         end
@@ -625,19 +914,24 @@ function LootLedger:OnLootMessage(rawMsg)
         if session then
             session.resolved = true
             session.allPassed = true
+            self:RecordToPersistentLog(session)
             self:NoteActivity(true)
             self:Render()
         end
     elseif parsed.kind == "won" then
         local session = FindOrCreateSession(parsed.itemLink, parsed.itemId, "grouploot", nil, parsed.player)
         if session then
-            session.resolved = true
-            session.winner = StripRealm(parsed.player)
-            -- Clear any stale winner flag on this session first
-            for _, r in ipairs(session.rolls) do
-                r.isWinner = (r.shortName and r.shortName:lower() == session.winner:lower())
+            local cleanWinner = StripRealm(parsed.player)
+            if IsValidPlayerName(cleanWinner) then
+                session.resolved = true
+                session.winner = cleanWinner
+                -- Clear any stale winner flag on this session first
+                for _, r in ipairs(session.rolls) do
+                    r.isWinner = (r.shortName and r.shortName:lower() == session.winner:lower())
+                end
+                UpsertRollEntry(session, parsed.player, parsed.rollType, parsed.roll, true)
+                self:RecordToPersistentLog(session)
             end
-            UpsertRollEntry(session, parsed.player, parsed.rollType, parsed.roll, true)
             self:NoteActivity(true)
             self:Render()
         end
@@ -741,7 +1035,10 @@ function LootLedger:OnSystemMessage(rawMsg)
 end
 
 -- ==========================================
--- Rendering Engine (ScrollingMessageFrame)
+-- Rendering Engine (Skinnable ScrollFrame + Real Texture Dividers)
+--   Uses real UI Texture dividers, clickable item header rows, and a
+--   UIPanelScrollFrameTemplate ScrollBar so EllesmereUI / ElvUI /
+--   DarkMode / Blizzard Default skin every element natively.
 -- ==========================================
 local ROLL_TYPE_STYLE = {
     Need  = { color = "|cff33ff66", label = "Need" },
@@ -763,38 +1060,181 @@ local function FormatRollLine(entry)
 
     local coloredName = ColorizePlayerName(entry.shortName or entry.player, entry.classFile)
     local winSuffix = entry.isWinner and " |cff00ff00<<|r" or ""
-    return string.format("  %s%s|r %s %s%s", style.color, style.label, numStr, coloredName, winSuffix)
+    return string.format("%s%s|r %s %s%s", style.color, style.label, numStr, coloredName, winSuffix)
 end
 
-local function FormatItemHeader(session)
-    local iconPrefix = ""
-    if session.itemIcon then
-        iconPrefix = "|T" .. tostring(session.itemIcon) .. ":13:13:0:0:64:64:4:60:4:60|t "
+local function HasAtlas(atlasName)
+    return C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(atlasName) ~= nil
+end
+
+local function StyleDividerTexture(tex)
+    if not tex then return end
+    local sk = ZTGL.Skinning
+    local provider = sk and sk.activeProvider or "blizzard"
+
+    -- Reset atlas/texcoords cleanly before re-styling
+    tex:SetTexture(nil)
+    tex:SetTexCoord(0, 1, 0, 1)
+
+    if provider == "ellesmere" then
+        local r, g, b = 0.047, 0.824, 0.616
+        if sk.euiFacade and sk.euiFacade.GetAccentColor then
+            local ok, ar, ag, ab = pcall(sk.euiFacade.GetAccentColor)
+            if ok and ar and ag and ab then
+                r, g, b = ar, ag, ab
+            end
+        end
+        -- Crisp 1px EllesmereUI hairline (matches ForeverCreateSheetDivider style)
+        tex:SetColorTexture(r * 0.70 + 0.08, g * 0.70 + 0.08, b * 0.70 + 0.08, 0.45)
+        tex:SetHeight(1)
+    elseif provider == "elvui" then
+        local r, g, b = 0.30, 0.30, 0.35
+        if type(_G.ElvUI) == "table" then
+            local ok, E = pcall(unpack, _G.ElvUI)
+            if ok and type(E) == "table" and E.media and type(E.media.bordercolor) == "table" then
+                local bc = E.media.bordercolor
+                r = math.max(bc[1] or 0.25, 0.22)
+                g = math.max(bc[2] or 0.25, 0.22)
+                b = math.max(bc[3] or 0.28, 0.24)
+            end
+        end
+        tex:SetColorTexture(r, g, b, 0.70)
+        tex:SetHeight(1)
+    elseif provider == "darkmode" then
+        tex:SetColorTexture(0.35, 0.35, 0.40, 0.60)
+        tex:SetHeight(1)
+    else
+        -- Blizzard Default: native Options_HorizontalDivider atlas
+        if HasAtlas("Options_HorizontalDivider") then
+            tex:SetAtlas("Options_HorizontalDivider", false)
+            tex:SetVertexColor(1, 0.82, 0, 0.55)
+            tex:SetHeight(2)
+        else
+            tex:SetColorTexture(0.55, 0.48, 0.36, 0.50)
+            tex:SetHeight(1)
+        end
     end
-    local linkText = session.itemLink or ("|cffffffff[" .. tostring(session.itemName or "Item") .. "]|r")
-    local sourceTag = (session.source == "gargul") and " |cff967FD2[Raid]|r" or ""
-    return iconPrefix .. linkText .. sourceTag
+end
+
+function LootLedger:AcquireDivider(index)
+    local tex = self.dividerPool[index]
+    if not tex then
+        tex = self.scrollChild:CreateTexture(nil, "ARTWORK")
+        self.dividerPool[index] = tex
+    end
+    StyleDividerTexture(tex)
+    return tex
+end
+
+function LootLedger:AcquireHeaderRow(index)
+    local row = self.headerPool[index]
+    if not row then
+        row = CreateFrame("Button", nil, self.scrollChild)
+        row:SetHeight(18)
+
+        local hl = row:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(1, 1, 1, 0.08)
+
+        local iconHolder = CreateFrame("Frame", nil, row)
+        iconHolder:SetSize(14, 14)
+        iconHolder:SetPoint("LEFT", row, "LEFT", 2, 0)
+        row.iconHolder = iconHolder
+
+        local icon = iconHolder:CreateTexture(nil, "ARTWORK")
+        icon:SetAllPoints()
+        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        row.icon = icon
+        Reg("icons", { texture = icon, parent = iconHolder })
+
+        local txt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        txt:SetPoint("LEFT", iconHolder, "RIGHT", 5, 0)
+        txt:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+        txt:SetJustifyH("LEFT")
+        if txt.SetWordWrap then txt:SetWordWrap(false) end
+        row.text = Reg("fontStrings", txt)
+
+        row:SetScript("OnEnter", function(self)
+            if self.itemLink and GameTooltip and LootLedger.frame then
+                GameTooltip:SetOwner(LootLedger.frame, "ANCHOR_LEFT")
+                pcall(GameTooltip.SetHyperlink, GameTooltip, self.itemLink)
+                GameTooltip:Show()
+            end
+        end)
+        row:SetScript("OnLeave", function()
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+        row:SetScript("OnClick", function(self, button)
+            if not self.itemLink then return end
+            if HandleModifiedItemClick and HandleModifiedItemClick(self.itemLink) then
+                return
+            end
+            if SetItemRef then
+                local linkData = self.itemLink:match("|H([^|]+)|h")
+                if linkData then
+                    SetItemRef(linkData, self.itemLink, button, self)
+                end
+            end
+        end)
+
+        self.headerPool[index] = row
+    end
+    return row
+end
+
+function LootLedger:AcquireLineRow(index)
+    local fs = self.linePool[index]
+    if not fs then
+        fs = self.scrollChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetJustifyH("LEFT")
+        if fs.SetWordWrap then fs:SetWordWrap(false) end
+        fs = Reg("fontStrings", fs)
+        self.linePool[index] = fs
+    end
+    return fs
+end
+
+function LootLedger:IsAtBottom()
+    if not self.scrollFrame then return true end
+    local maxScroll = self.scrollFrame:GetVerticalScrollRange() or 0
+    if maxScroll <= 2 then return true end
+    local curScroll = self.scrollFrame:GetVerticalScroll() or 0
+    return curScroll >= (maxScroll - 6)
+end
+
+function LootLedger:ScrollToBottom()
+    if not self.scrollFrame then return end
+    self.scrollFrame:UpdateScrollChildRect()
+    local maxScroll = math.max(0, self.scrollFrame:GetVerticalScrollRange() or 0)
+    self.scrollFrame:SetVerticalScroll(maxScroll)
+    self:UpdateScrollIndicator()
 end
 
 function LootLedger:UpdateScrollIndicator()
-    if not self.msgFrame or not self.bottomBtn then return end
-    local atBottom = self.msgFrame:AtBottom()
+    if not self.scrollFrame or not self.bottomBtn then return end
+    local atBottom = self:IsAtBottom()
     self.bottomBtn:SetShown(not atBottom)
 end
 
 function LootLedger:Render()
-    if not self.msgFrame then return end
+    if not self.scrollFrame or not self.scrollChild then return end
     local db = self:GetDB()
     if not db then return end
 
-    local wasAtBottom = self.msgFrame:AtBottom()
-    local prevOffset = self.msgFrame:GetScrollOffset()
+    local wasAtBottom = self:IsAtBottom()
+    local prevScroll = self.scrollFrame:GetVerticalScroll() or 0
 
-    self.msgFrame:Clear()
+    local contentW = self.scrollFrame:GetWidth()
+    if not contentW or contentW < 80 then
+        contentW = ((self.frame and self.frame:GetWidth()) or 320) - 44
+    end
+    self.scrollChild:SetWidth(contentW)
 
     local winnersOnly = db.winnersOnly == true
     local showPasses = db.showPasses == true
     local renderedBlocks = 0
+    local headerIdx, lineIdx, dividerIdx = 0, 0, 0
+    local yOffset = 2
 
     for _, session in ipairs(db.history) do
         local linesToShow = {}
@@ -818,40 +1258,95 @@ function LootLedger:Render()
             if hasWinnerLine then
                 shouldShowBlock = true
             elseif session.winner and session.winner ~= "" then
-                -- Fallback if winner was recorded without a roll entry
-                table.insert(linesToShow, string.format("  |cff00ff00Won|r %s |cff00ff00<<|r", ColorizePlayerName(session.winner)))
+                table.insert(linesToShow, string.format("|cff00ff00Won|r %s |cff00ff00<<|r", ColorizePlayerName(session.winner)))
                 shouldShowBlock = true
             end
         else
             if #linesToShow > 0 then
                 shouldShowBlock = true
             elseif session.allPassed then
-                table.insert(linesToShow, "  |cff777777Everyone passed|r")
+                table.insert(linesToShow, "|cff777777Everyone passed|r")
                 shouldShowBlock = true
             elseif not session.resolved then
-                table.insert(linesToShow, "  |cff888888Rolling...|r")
+                table.insert(linesToShow, "|cff888888Rolling...|r")
                 shouldShowBlock = true
             end
         end
 
         if shouldShowBlock then
             if renderedBlocks > 0 then
-                self.msgFrame:AddMessage("|cff3d2452────────────────────────|r")
+                yOffset = yOffset + 4
+                dividerIdx = dividerIdx + 1
+                local div = self:AcquireDivider(dividerIdx)
+                div:ClearAllPoints()
+                div:SetPoint("TOPLEFT", self.scrollChild, "TOPLEFT", 4, -yOffset)
+                div:SetPoint("TOPRIGHT", self.scrollChild, "TOPRIGHT", -4, -yOffset)
+                div:Show()
+                yOffset = yOffset + 6
             end
-            self.msgFrame:AddMessage(FormatItemHeader(session))
+
+            -- Item Header Row
+            headerIdx = headerIdx + 1
+            local hdr = self:AcquireHeaderRow(headerIdx)
+            hdr:ClearAllPoints()
+            hdr:SetPoint("TOPLEFT", self.scrollChild, "TOPLEFT", 0, -yOffset)
+            hdr:SetPoint("TOPRIGHT", self.scrollChild, "TOPRIGHT", 0, -yOffset)
+            hdr.itemLink = session.itemLink
+            if session.itemIcon then
+                hdr.icon:SetTexture(session.itemIcon)
+                hdr.iconHolder:Show()
+                hdr.text:ClearAllPoints()
+                hdr.text:SetPoint("LEFT", hdr.iconHolder, "RIGHT", 5, 0)
+                hdr.text:SetPoint("RIGHT", hdr, "RIGHT", -2, 0)
+            else
+                hdr.iconHolder:Hide()
+                hdr.text:ClearAllPoints()
+                hdr.text:SetPoint("LEFT", hdr, "LEFT", 2, 0)
+                hdr.text:SetPoint("RIGHT", hdr, "RIGHT", -2, 0)
+            end
+            local linkText = session.itemLink or ("|cffffffff[" .. tostring(session.itemName or "Item") .. "]|r")
+            local sourceTag = (session.source == "gargul") and " |cff967FD2[Raid]|r" or ""
+            hdr.text:SetText(linkText .. sourceTag)
+            hdr:Show()
+            yOffset = yOffset + 19
+
+            -- Roll Lines
             for _, line in ipairs(linesToShow) do
-                self.msgFrame:AddMessage(line)
+                lineIdx = lineIdx + 1
+                local fs = self:AcquireLineRow(lineIdx)
+                fs:ClearAllPoints()
+                fs:SetPoint("TOPLEFT", self.scrollChild, "TOPLEFT", 12, -yOffset)
+                fs:SetPoint("TOPRIGHT", self.scrollChild, "TOPRIGHT", -2, -yOffset)
+                fs:SetText(line)
+                fs:Show()
+                yOffset = yOffset + 15
             end
+
             renderedBlocks = renderedBlocks + 1
         end
     end
 
+    -- Hide any unused pooled elements
+    for i = headerIdx + 1, #self.headerPool do
+        self.headerPool[i]:Hide()
+    end
+    for i = lineIdx + 1, #self.linePool do
+        self.linePool[i]:Hide()
+    end
+    for i = dividerIdx + 1, #self.dividerPool do
+        self.dividerPool[i]:Hide()
+    end
+
+    local viewH = (self.scrollFrame:GetHeight() or 180)
+    self.scrollChild:SetHeight(math.max(viewH, yOffset + 6))
+    self.scrollFrame:UpdateScrollChildRect()
+
     if self.emptyText then
         if renderedBlocks == 0 then
             if winnersOnly and #db.history > 0 then
-                self.emptyText:SetText("No winning rolls yet.\nUncheck |cff33ff66Win|r to view active rolls.")
+                self.emptyText:SetText("No winning rolls yet.\nClick |cffffd100Win|r to view active rolls.")
             else
-                self.emptyText:SetText("LootLedger is listening.\nGroup Loot & Gargul rolls will appear here.\n\nType |cff00ff00/auto ledger test|r to preview.")
+                self.emptyText:SetText("LootLedger is listening.\nGroup Loot & Gargul rolls will appear here.\n\nType |cffffd100/auto ledger test|r to preview.")
             end
             self.emptyText:Show()
         else
@@ -860,9 +1355,10 @@ function LootLedger:Render()
     end
 
     if wasAtBottom then
-        self.msgFrame:ScrollToBottom()
+        self:ScrollToBottom()
     else
-        self.msgFrame:SetScrollOffset(prevOffset)
+        local maxScroll = math.max(0, self.scrollFrame:GetVerticalScrollRange() or 0)
+        self.scrollFrame:SetVerticalScroll(math.min(prevScroll, maxScroll))
     end
 
     self:UpdateToolbarVisuals()
@@ -871,27 +1367,75 @@ end
 
 -- ==========================================
 -- Floating Window UI Construction
+--   Uses BasicFrameTemplateWithInset registered with ZTGL.Skinning so
+--   LootLedger follows the active skin (EllesmereUI > ElvUI > DarkMode > Blizzard).
+--   Footer controls use borderless transparent text buttons matching
+--   EllesmereUI's option-bar style (White when available, Yellow when active).
 -- ==========================================
-local function CreateMiniHeaderButton(parent, width, label, tooltipTitle, tooltipBody, onClick)
-    local btn = CreateFrame("Button", nil, parent, "BackdropTemplate")
-    btn:SetSize(width, 16)
-    btn:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    btn:SetBackdropColor(0.14, 0.14, 0.18, 0.85)
-    btn:SetBackdropBorderColor(0.32, 0.32, 0.38, 0.85)
+local COLOR_ACTIVE_R, COLOR_ACTIVE_G, COLOR_ACTIVE_B = 1.0, 0.82, 0.0   -- Yellow (#FFD100)
+local COLOR_AVAIL_R,  COLOR_AVAIL_G,  COLOR_AVAIL_B  = 1.0, 1.0,  1.0   -- White  (#FFFFFF)
+local COLOR_MUTED_R,  COLOR_MUTED_G,  COLOR_MUTED_B  = 0.55, 0.55, 0.55 -- Muted grey
 
-    local txt = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    txt:SetPoint("CENTER", 0, 0)
-    txt:SetText(label)
-    btn.text = txt
+local LOCK_ICON_LOCKED   = "Interface\\AddOns\\ZipTrix_GroupLoot\\Assets\\lock-locked"
+local LOCK_ICON_UNLOCKED = "Interface\\AddOns\\ZipTrix_GroupLoot\\Assets\\lock-unlocked"
+
+local function ApplyFooterButtonVisual(btn)
+    if not btn or not btn._label then return end
+    local textW = btn._label:GetStringWidth()
+    if textW and textW > 0 then
+        local targetW = math.max(20, math.ceil(textW + 10))
+        if math.abs((btn:GetWidth() or 0) - targetW) > 1 then
+            btn:SetWidth(targetW)
+        end
+    end
+    local state = btn._state or "available"
+    local hovering = btn._hovering == true
+    if state == "active" then
+        btn._label:SetTextColor(COLOR_ACTIVE_R, hovering and 0.90 or COLOR_ACTIVE_G, hovering and 0.25 or COLOR_ACTIVE_B, 1)
+        if btn._underline then btn._underline:Show() end
+    elseif state == "muted" then
+        btn._label:SetTextColor(COLOR_MUTED_R, COLOR_MUTED_G, COLOR_MUTED_B, hovering and 0.80 or 0.60)
+        if btn._underline then btn._underline:Hide() end
+    else
+        btn._label:SetTextColor(COLOR_AVAIL_R, COLOR_AVAIL_G, COLOR_AVAIL_B, hovering and 1.0 or 0.85)
+        if btn._underline then btn._underline:Hide() end
+    end
+end
+
+local function SetFooterButtonState(btn, state)
+    if not btn then return end
+    btn._state = state or "available"
+    ApplyFooterButtonVisual(btn)
+end
+
+local function CreateFooterTextButton(parent, labelText, tooltipTitle, tooltipBody, onClick)
+    local btn = CreateFrame("Button", nil, parent)
+    btn:SetHeight(22)
+
+    local label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    label:SetPoint("CENTER", btn, "CENTER", 0, 1)
+    label:SetText(labelText)
+    btn._label = Reg("fontStrings", label)
+    btn._state = "available"
+    btn._hovering = false
+
+    local textW = math.max(20, math.ceil((label:GetStringWidth() or 28) + 10))
+    btn:SetWidth(textW)
+
+    -- Subtle 2px yellow underline shown when toggle state is active (EllesmereUI option-bar style)
+    local underline = btn:CreateTexture(nil, "ARTWORK")
+    underline:SetColorTexture(COLOR_ACTIVE_R, COLOR_ACTIVE_G, COLOR_ACTIVE_B, 0.95)
+    underline:SetHeight(2)
+    underline:SetPoint("BOTTOMLEFT", btn, "BOTTOMLEFT", 3, 0)
+    underline:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -3, 0)
+    underline:Hide()
+    btn._underline = underline
 
     btn:SetScript("OnClick", onClick)
     btn:SetScript("OnEnter", function(self)
-        self:SetBackdropBorderColor(0.64, 0.19, 0.79, 1)
-        if GameTooltip then
+        self._hovering = true
+        ApplyFooterButtonVisual(self)
+        if GameTooltip and tooltipTitle then
             GameTooltip:SetOwner(self, "ANCHOR_TOP")
             GameTooltip:AddLine(tooltipTitle, 1, 0.82, 0)
             if tooltipBody then
@@ -901,12 +1445,92 @@ local function CreateMiniHeaderButton(parent, width, label, tooltipTitle, toolti
         end
     end)
     btn:SetScript("OnLeave", function(self)
-        LootLedger:UpdateToolbarVisuals()
+        self._hovering = false
+        ApplyFooterButtonVisual(self)
         if GameTooltip and GameTooltip:IsOwned(self) then
             GameTooltip:Hide()
         end
     end)
+
+    ApplyFooterButtonVisual(btn)
     return btn
+end
+
+local function ApplyLockButtonVisual(btn, isLocked)
+    if not btn or not btn._icon then return end
+    btn._locked = isLocked and true or false
+    local hovering = btn._hovering == true
+    if btn._locked then
+        btn._icon:SetTexture(LOCK_ICON_LOCKED)
+        btn._icon:SetVertexColor(COLOR_ACTIVE_R, hovering and 0.90 or COLOR_ACTIVE_G, hovering and 0.25 or COLOR_ACTIVE_B, 1)
+    else
+        btn._icon:SetTexture(LOCK_ICON_UNLOCKED)
+        btn._icon:SetVertexColor(COLOR_AVAIL_R, COLOR_AVAIL_G, COLOR_AVAIL_B, hovering and 1.0 or 0.85)
+    end
+end
+
+local function StyleChromeDivider(tex, isHeader)
+    if not tex then return end
+    local sk = ZTGL.Skinning
+    local provider = sk and sk.activeProvider or "blizzard"
+
+    tex:SetTexture(nil)
+    tex:SetTexCoord(0, 1, 0, 1)
+
+    if provider == "ellesmere" then
+        tex:SetColorTexture(0.22, 0.22, 0.22, 0.90)
+        tex:SetHeight(1)
+        tex:Show()
+    elseif provider == "elvui" then
+        local r, g, b = 0.25, 0.25, 0.28
+        if type(_G.ElvUI) == "table" then
+            local ok, E = pcall(unpack, _G.ElvUI)
+            if ok and type(E) == "table" and E.media and type(E.media.bordercolor) == "table" then
+                local bc = E.media.bordercolor
+                r = math.max(bc[1] or 0.22, 0.18)
+                g = math.max(bc[2] or 0.22, 0.18)
+                b = math.max(bc[3] or 0.25, 0.20)
+            end
+        end
+        tex:SetColorTexture(r, g, b, 0.85)
+        tex:SetHeight(1)
+        tex:Show()
+    elseif provider == "darkmode" then
+        if isHeader then
+            -- BasicFrameTemplateWithInset already draws its native title seam
+            tex:Hide()
+        else
+            tex:SetColorTexture(0.30, 0.30, 0.34, 0.70)
+            tex:SetHeight(1)
+            tex:Show()
+        end
+    else
+        if isHeader then
+            tex:Hide()
+        elseif HasAtlas("Options_HorizontalDivider") then
+            tex:SetAtlas("Options_HorizontalDivider", false)
+            tex:SetVertexColor(1, 0.82, 0, 0.65)
+            tex:SetHeight(2)
+            tex:Show()
+        else
+            tex:SetColorTexture(0.55, 0.48, 0.36, 0.60)
+            tex:SetHeight(1)
+            tex:Show()
+        end
+    end
+end
+
+function LootLedger:OnSkinApplied(provider)
+    StyleChromeDivider(self.headerDivider, true)
+    StyleChromeDivider(self.footerDivider, false)
+    self:Render()
+    if self.logFrame then
+        StyleChromeDivider(self.logHeaderDivider, true)
+        StyleChromeDivider(self.logFooterDivider, false)
+        if self.logFrame:IsShown() then
+            self:RenderLog()
+        end
+    end
 end
 
 function LootLedger:UpdateToolbarVisuals()
@@ -915,68 +1539,36 @@ function LootLedger:UpdateToolbarVisuals()
 
     if self.titleText then
         local count = #(db.history or {})
-        self.titleText:SetText(string.format("%sLoot|rLedger |cff888899(%d)|r", ZTGL.COLOR, count))
+        self.titleText:SetText(string.format("|cffffd100LootLedger|r |cffcccccc(%d)|r", count))
     end
 
     if self.winnersBtn then
-        if db.winnersOnly then
-            self.winnersBtn:SetBackdropColor(0.08, 0.28, 0.14, 0.95)
-            self.winnersBtn:SetBackdropBorderColor(0.20, 0.85, 0.40, 0.95)
-            self.winnersBtn.text:SetText("|cff33ff66Win|r")
-        else
-            self.winnersBtn:SetBackdropColor(0.14, 0.14, 0.18, 0.85)
-            self.winnersBtn:SetBackdropBorderColor(0.32, 0.32, 0.38, 0.85)
-            self.winnersBtn.text:SetText("|cffaaaaaaWin|r")
-        end
+        SetFooterButtonState(self.winnersBtn, db.winnersOnly and "active" or "available")
     end
 
     if self.passBtn then
         if db.winnersOnly then
-            self.passBtn:SetAlpha(0.35)
+            SetFooterButtonState(self.passBtn, "muted")
         else
-            self.passBtn:SetAlpha(1)
-        end
-        if db.showPasses then
-            self.passBtn:SetBackdropColor(0.22, 0.18, 0.30, 0.95)
-            self.passBtn:SetBackdropBorderColor(0.64, 0.19, 0.79, 0.95)
-            self.passBtn.text:SetText("|cffffffffPass|r")
-        else
-            self.passBtn:SetBackdropColor(0.14, 0.14, 0.18, 0.85)
-            self.passBtn:SetBackdropBorderColor(0.32, 0.32, 0.38, 0.85)
-            self.passBtn.text:SetText("|cff888888Pass|r")
+            SetFooterButtonState(self.passBtn, db.showPasses and "active" or "available")
         end
     end
 
-    if self.lockBtn then
-        if db.locked then
-            self.lockBtn:SetBackdropColor(0.30, 0.18, 0.08, 0.95)
-            self.lockBtn:SetBackdropBorderColor(0.95, 0.65, 0.15, 0.95)
-            self.lockBtn.text:SetText("|cffffaa22Lock|r")
-        else
-            self.lockBtn:SetBackdropColor(0.14, 0.14, 0.18, 0.85)
-            self.lockBtn:SetBackdropBorderColor(0.32, 0.32, 0.38, 0.85)
-            self.lockBtn.text:SetText("|cffaaaaaaLock|r")
-        end
+    if self.logBtn then
+        local logOpen = self.logFrame and self.logFrame:IsShown()
+        SetFooterButtonState(self.logBtn, logOpen and "active" or "available")
     end
 
     if self.clearBtn then
-        self.clearBtn:SetBackdropColor(0.14, 0.14, 0.18, 0.85)
-        self.clearBtn:SetBackdropBorderColor(0.32, 0.32, 0.38, 0.85)
+        SetFooterButtonState(self.clearBtn, "available")
     end
 
-    if self.closeBtn then
-        self.closeBtn:SetBackdropColor(0.22, 0.10, 0.12, 0.85)
-        self.closeBtn:SetBackdropBorderColor(0.45, 0.22, 0.24, 0.85)
+    if self.lockBtn then
+        ApplyLockButtonVisual(self.lockBtn, db.locked)
     end
 
     if self.resizeHandle then
         self.resizeHandle:SetShown(not db.locked)
-    end
-
-    if db.locked then
-        self.frame:SetBackdropBorderColor(0.24, 0.24, 0.28, 0.80)
-    else
-        self.frame:SetBackdropBorderColor(0.64, 0.19, 0.79, 0.75)
     end
 end
 
@@ -984,6 +1576,10 @@ function LootLedger:Initialize()
     if self.initialized then return end
     local db = self:GetDB()
     if not db then return end
+
+    -- Clean up any legacy corrupted entries (numeric lootHistory IDs / item links) & prune 90-day Log
+    SanitizeHistory(db)
+    self:PruneLog()
 
     -- Resume nextSessionId from saved history
     local maxId = 0
@@ -994,7 +1590,9 @@ function LootLedger:Initialize()
     end
     self.nextSessionId = maxId + 1
 
-    local f = CreateFrame("Frame", "ZipTrixGroupLootLedgerFrame", UIParent, "BackdropTemplate")
+    -- Standard Blizzard BasicFrameTemplateWithInset for universal skinnability
+    -- (matches ZipTrixGroupLootFrame & Dialogs across EllesmereUI / ElvUI / DarkMode / Blizzard)
+    local f = CreateFrame("Frame", "ZipTrixGroupLootLedgerFrame", UIParent, "BasicFrameTemplateWithInset")
     f:SetSize(
         math.max(MIN_WIDTH, math.min(MAX_WIDTH, db.width or 320)),
         math.max(MIN_HEIGHT, math.min(MAX_HEIGHT, db.height or 260))
@@ -1012,174 +1610,209 @@ function LootLedger:Initialize()
         f:SetMaxResize(MAX_WIDTH, MAX_HEIGHT)
     end
 
-    f:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    f:SetBackdropColor(0.05, 0.05, 0.07, 0.86)
-    f:SetBackdropBorderColor(0.64, 0.19, 0.79, 0.75)
-
-    -- Header Bar (Drag handle)
-    local header = CreateFrame("Frame", nil, f, "BackdropTemplate")
-    header:SetHeight(24)
-    header:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -1)
-    header:SetPoint("TOPRIGHT", f, "TOPRIGHT", -1, -1)
-    header:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-    })
-    header:SetBackdropColor(0.10, 0.08, 0.14, 0.94)
-    header:EnableMouse(true)
-    header:RegisterForDrag("LeftButton")
-    header:SetScript("OnDragStart", function()
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", function(self)
         local cur = LootLedger:GetDB()
         if cur and not cur.locked then
-            f:StartMoving()
+            self:StartMoving()
         end
     end)
-    header:SetScript("OnDragStop", function()
-        f:StopMovingOrSizing()
+    f:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
         local cur = LootLedger:GetDB()
         if cur then
-            local pt, _, relPt, x, y = f:GetPoint(1)
+            local pt, _, relPt, x, y = self:GetPoint(1)
             cur.point = pt or "RIGHT"
             cur.relPoint = relPt or "RIGHT"
             cur.x = math.floor((x or 0) + 0.5)
             cur.y = math.floor((y or 0) + 0.5)
         end
     end)
-    self.header = header
 
-    -- Divider under header
-    local divider = f:CreateTexture(nil, "ARTWORK")
-    divider:SetHeight(1)
-    divider:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, 0)
-    divider:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, 0)
-    divider:SetColorTexture(0.64, 0.19, 0.79, 0.45)
+    -- EllesmereUI Shell options: matching 28px dark bottom footer strip
+    -- (ignored by ElvUI / DarkMode / Blizzard Default, preserving skin priority)
+    f.ztgl_shellOpts = { bottomBar = 28 }
 
-    -- Logo & Title
-    local logo = header:CreateTexture(nil, "OVERLAY")
+    -- If the client template includes a child Inset frame, size it above the footer strip
+    if f.Inset then
+        f.Inset:ClearAllPoints()
+        f.Inset:SetPoint("TOPLEFT", f, "TOPLEFT", 6, -26)
+        f.Inset:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -6, 28)
+    end
+
+    -- Wire built-in CloseButton to LootLedger:Hide() so visibility state stays in sync
+    if f.CloseButton then
+        f.CloseButton:SetScript("OnClick", function()
+            LootLedger:Hide()
+        end)
+    end
+
+    -- Register core chrome with Universal Skinning Hub
+    Reg("frames", f)
+    if f.Inset then Reg("insets", f.Inset) end
+    if f.CloseButton then Reg("closeButtons", f.CloseButton) end
+
+    -- Non-interactive overlay frame for custom chrome (logo + band dividers)
+    -- Kept on a child frame so S.Shell FadeRegions/Restrip & DarkMode never alter them
+    local chrome = CreateFrame("Frame", nil, f)
+    chrome:SetAllPoints(f)
+    chrome:SetFrameLevel(f:GetFrameLevel() + 2)
+    self.chrome = chrome
+
+    -- Header Band (0..-25px): Logo + Title + Lock Icon (left of Close X)
+    local logo = chrome:CreateTexture(nil, "OVERLAY")
     logo:SetSize(14, 14)
-    logo:SetPoint("LEFT", header, "LEFT", 6, 0)
+    logo:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -5)
     logo:SetTexture("Interface\\AddOns\\ZipTrix_GroupLoot\\Assets\\logo-round")
+    self.logo = logo
 
-    local titleText = header:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    titleText:SetPoint("LEFT", logo, "RIGHT", 5, 0)
-    titleText:SetJustifyH("LEFT")
-    self.titleText = titleText
-
-    -- Header Buttons (right-to-left)
-    local closeBtn = CreateMiniHeaderButton(header, 18, "|cffff6666X|r", "Hide LootLedger", "Close the floating LootLedger window. Reopen with /auto ledger.", function()
-        LootLedger:Hide()
-    end)
-    closeBtn:SetPoint("RIGHT", header, "RIGHT", -4, 0)
-    self.closeBtn = closeBtn
-
-    local clearBtn = CreateMiniHeaderButton(header, 28, "|cffccccccClr|r", "Clear History", "Clear all saved items from the LootLedger.", function()
-        LootLedger:ClearHistory()
-    end)
-    clearBtn:SetPoint("RIGHT", closeBtn, "LEFT", -3, 0)
-    self.clearBtn = clearBtn
-
-    local lockBtn = CreateMiniHeaderButton(header, 32, "Lock", "Lock / Unlock Window", "Prevent accidentally moving or resizing the LootLedger window.", function()
+    local lockBtn = CreateFrame("Button", nil, f)
+    lockBtn:SetSize(18, 18)
+    lockBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -26, -3)
+    lockBtn:SetFrameLevel(f:GetFrameLevel() + 8)
+    local lockIcon = lockBtn:CreateTexture(nil, "OVERLAY")
+    lockIcon:SetSize(13, 13)
+    lockIcon:SetPoint("CENTER", lockBtn, "CENTER", 0, 0)
+    lockBtn._icon = lockIcon
+    lockBtn._hovering = false
+    lockBtn:SetScript("OnClick", function()
         LootLedger:ToggleLock()
     end)
-    lockBtn:SetPoint("RIGHT", clearBtn, "LEFT", -3, 0)
-    self.lockBtn = lockBtn
-
-    local passBtn = CreateMiniHeaderButton(header, 34, "Pass", "Show / Hide Passes", "Toggle displaying Pass rolls in the LootLedger.", function()
-        LootLedger:ToggleShowPasses()
-    end)
-    passBtn:SetPoint("RIGHT", lockBtn, "LEFT", -3, 0)
-    self.passBtn = passBtn
-
-    local winnersBtn = CreateMiniHeaderButton(header, 30, "Win", "Winners Only Filter", "Show only winning rolls and hide all other rolls.", function()
-        LootLedger:ToggleWinnersOnly()
-    end)
-    winnersBtn:SetPoint("RIGHT", passBtn, "LEFT", -3, 0)
-    self.winnersBtn = winnersBtn
-
-    -- ScrollingMessageFrame body
-    local msgFrame = CreateFrame("ScrollingMessageFrame", "ZipTrixGroupLootLedgerScroll", f)
-    msgFrame:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -30)
-    msgFrame:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -8, 12)
-    msgFrame:SetFontObject(ChatFontNormal)
-    local fontPath, fontSize, fontFlags = msgFrame:GetFont()
-    if fontPath then
-        msgFrame:SetFont(fontPath, math.max(11, (fontSize or 12) - 1), fontFlags or "")
-    end
-    msgFrame:SetJustifyH("LEFT")
-    msgFrame:SetFading(false)
-    msgFrame:SetMaxLines(1000)
-    msgFrame:SetInsertMode("BOTTOM")
-    msgFrame:SetSpacing(2)
-    msgFrame:SetHyperlinksEnabled(true)
-    msgFrame:EnableMouseWheel(true)
-
-    msgFrame:SetScript("OnMouseWheel", function(self, delta)
-        if IsShiftKeyDown() then
-            if delta > 0 then self:ScrollToTop() else self:ScrollToBottom() end
-        else
-            for _ = 1, 3 do
-                if delta > 0 then self:ScrollUp() else self:ScrollDown() end
+    lockBtn:SetScript("OnEnter", function(self)
+        self._hovering = true
+        ApplyLockButtonVisual(self, self._locked)
+        if GameTooltip then
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            if self._locked then
+                GameTooltip:AddLine("Unlock LootLedger", 1, 0.82, 0)
+                GameTooltip:AddLine("Window is locked. Click to allow moving and resizing.", 0.9, 0.9, 0.95, true)
+            else
+                GameTooltip:AddLine("Lock LootLedger", 1, 0.82, 0)
+                GameTooltip:AddLine("Click to lock window position and size.", 0.9, 0.9, 0.95, true)
             end
-        end
-        LootLedger:UpdateScrollIndicator()
-    end)
-
-    msgFrame:SetScript("OnHyperlinkEnter", function(self, linkData)
-        if not linkData or not GameTooltip then return end
-        local linkType = linkData:match("^(%a+):")
-        if linkType == "item" or linkType == "enchant" or linkType == "spell" then
-            GameTooltip:SetOwner(f, "ANCHOR_LEFT")
-            pcall(GameTooltip.SetHyperlink, GameTooltip, linkData)
             GameTooltip:Show()
         end
     end)
-
-    msgFrame:SetScript("OnHyperlinkLeave", function()
-        if GameTooltip then GameTooltip:Hide() end
-    end)
-
-    msgFrame:SetScript("OnHyperlinkClick", function(self, linkData, text, button)
-        if SetItemRef then
-            SetItemRef(linkData, text, button, self)
+    lockBtn:SetScript("OnLeave", function(self)
+        self._hovering = false
+        ApplyLockButtonVisual(self, self._locked)
+        if GameTooltip and GameTooltip:IsOwned(self) then
+            GameTooltip:Hide()
         end
     end)
-    self.msgFrame = msgFrame
+    self.lockBtn = lockBtn
 
-    -- Empty state hint
-    local emptyText = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    emptyText:SetPoint("CENTER", msgFrame, "CENTER", 0, 0)
-    emptyText:SetWidth(220)
-    emptyText:SetJustifyH("CENTER")
-    self.emptyText = emptyText
+    local titleText = f.TitleText or chrome:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    titleText:ClearAllPoints()
+    titleText:SetPoint("LEFT", logo, "RIGHT", 5, 0)
+    titleText:SetPoint("RIGHT", lockBtn, "LEFT", -4, 0)
+    titleText:SetJustifyH("LEFT")
+    if titleText.SetWordWrap then titleText:SetWordWrap(false) end
+    self.titleText = Reg("fontStrings", titleText)
 
-    -- "↓ Latest" jump-to-bottom button (visible only when scrolled up)
-    local bottomBtn = CreateFrame("Button", nil, f, "BackdropTemplate")
-    bottomBtn:SetSize(58, 18)
-    bottomBtn:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -18, 6)
-    bottomBtn:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8x8",
-        edgeFile = "Interface\\Buttons\\WHITE8x8",
-        edgeSize = 1,
-    })
-    bottomBtn:SetBackdropColor(0.22, 0.08, 0.30, 0.92)
-    bottomBtn:SetBackdropBorderColor(0.64, 0.19, 0.79, 0.95)
-    local bTxt = bottomBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    bTxt:SetPoint("CENTER", 0, 0)
-    bTxt:SetText("v Latest")
-    bottomBtn:SetScript("OnClick", function()
-        msgFrame:ScrollToBottom()
+    -- Header & Footer band hairlines
+    local headerDivider = chrome:CreateTexture(nil, "ARTWORK")
+    headerDivider:SetPoint("TOPLEFT", f, "TOPLEFT", 2, -25)
+    headerDivider:SetPoint("TOPRIGHT", f, "TOPRIGHT", -2, -25)
+    self.headerDivider = headerDivider
+
+    local footerDivider = chrome:CreateTexture(nil, "ARTWORK")
+    footerDivider:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 4, 28)
+    footerDivider:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -4, 28)
+    self.footerDivider = footerDivider
+
+    StyleChromeDivider(headerDivider, true)
+    StyleChromeDivider(footerDivider, false)
+
+    -- Dedicated ScrollFrame Body (anchored directly to f: strictly below the 25px header
+    -- & CloseButton hit-rect, and strictly above the 28px footer bar & resize grip)
+    local scrollFrame = CreateFrame("ScrollFrame", "ZipTrixGroupLootLedgerScroll", f, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", f, "TOPLEFT", 10, -32)
+    scrollFrame:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -28, 32)
+    scrollFrame:EnableMouseWheel(true)
+    if scrollFrame.ScrollBar then
+        Reg("scrollBars", scrollFrame.ScrollBar)
+    end
+
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetSize(260, 180)
+    scrollFrame:SetScrollChild(scrollChild)
+
+    scrollFrame:SetScript("OnMouseWheel", function(self, delta)
+        local maxScroll = math.max(0, self:GetVerticalScrollRange() or 0)
+        if IsShiftKeyDown() then
+            self:SetVerticalScroll(delta > 0 and 0 or maxScroll)
+        else
+            local cur = self:GetVerticalScroll() or 0
+            local nextVal = math.max(0, math.min(maxScroll, cur - (delta * 36)))
+            self:SetVerticalScroll(nextVal)
+        end
         LootLedger:UpdateScrollIndicator()
     end)
+
+    scrollFrame:HookScript("OnVerticalScroll", function()
+        LootLedger:UpdateScrollIndicator()
+    end)
+
+    self.scrollFrame = scrollFrame
+    self.scrollChild = scrollChild
+
+    -- Empty state hint (centered in the scroll viewport)
+    local emptyText = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    emptyText:SetPoint("CENTER", scrollFrame, "CENTER", 0, 0)
+    emptyText:SetWidth(210)
+    emptyText:SetJustifyH("CENTER")
+    self.emptyText = Reg("fontStrings", emptyText)
+
+    -- "v Latest" jump-to-bottom button (floats inside bottom-right of scroll viewport, above footer)
+    local bottomBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    bottomBtn:SetSize(64, 18)
+    bottomBtn:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -32, 35)
+    bottomBtn:SetFrameLevel(scrollFrame:GetFrameLevel() + 8)
+    bottomBtn:SetText("v Latest")
+    bottomBtn:SetScript("OnClick", function()
+        LootLedger:ScrollToBottom()
+    end)
     bottomBtn:Hide()
-    self.bottomBtn = bottomBtn
+    self.bottomBtn = Reg("buttons", bottomBtn)
+
+    -- Footer Band (0..28px): Borderless transparent text controls (EllesmereUI option-bar style)
+    local toolbar = CreateFrame("Frame", nil, f)
+    toolbar:SetHeight(22)
+    toolbar:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 8, 3)
+    toolbar:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -20, 3)
+    toolbar:SetFrameLevel(f:GetFrameLevel() + 4)
+    self.toolbar = toolbar
+
+    local winnersBtn = CreateFooterTextButton(toolbar, "Win", "Winners Only Filter", "Show only winning rolls and hide all other rolls.", function()
+        LootLedger:ToggleWinnersOnly()
+    end)
+    winnersBtn:SetPoint("LEFT", toolbar, "LEFT", 2, 0)
+    self.winnersBtn = winnersBtn
+
+    local passBtn = CreateFooterTextButton(toolbar, "Pass", "Show / Hide Passes", "Toggle displaying Pass rolls in the LootLedger.", function()
+        LootLedger:ToggleShowPasses()
+    end)
+    passBtn:SetPoint("LEFT", winnersBtn, "RIGHT", 10, 0)
+    self.passBtn = passBtn
+
+    local clearBtn = CreateFooterTextButton(toolbar, "Clr", "Clear Live Ledger", "Clear the live LootLedger list (does not erase your 90-day Log).", function()
+        LootLedger:ClearHistory()
+    end)
+    clearBtn:SetPoint("RIGHT", toolbar, "RIGHT", 0, 0)
+    self.clearBtn = clearBtn
+
+    local logBtn = CreateFooterTextButton(toolbar, "Log", "GroupLoot Log (90 Days)", "Open the persistent Dungeon & Open World Group Loot history log.", function()
+        LootLedger:ToggleLog()
+    end)
+    logBtn:SetPoint("RIGHT", clearBtn, "LEFT", -10, 0)
+    self.logBtn = logBtn
 
     -- Resize Handle
     local resizeHandle = CreateFrame("Button", nil, f)
     resizeHandle:SetSize(14, 14)
-    resizeHandle:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -2, 2)
+    resizeHandle:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -3, 3)
+    resizeHandle:SetFrameLevel(f:GetFrameLevel() + 10)
     resizeHandle:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
     resizeHandle:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
     resizeHandle:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
@@ -1199,8 +1832,12 @@ function LootLedger:Initialize()
         if math.abs(height - clampedH) > 0.5 then self:SetHeight(clampedH) end
         local cur = LootLedger:GetDB()
         if cur then
+            local prevW = cur.width or 320
             cur.width = math.floor(clampedW + 0.5)
             cur.height = math.floor(clampedH + 0.5)
+            if math.abs(cur.width - prevW) >= 4 then
+                LootLedger:Render()
+            end
         end
     end)
 
@@ -1349,6 +1986,570 @@ function LootLedger:ClearHistory(silent)
 end
 
 -- ==========================================
+-- Persistent Historical Log Viewer Window (Lazy, Paginated, Searchable)
+--   25 items/page so even 500 saved entries (90 days) use minimal RAM.
+-- ==========================================
+local LOG_PAGE_SIZE = 25
+local LOG_MIN_W, LOG_MAX_W = 340, 620
+local LOG_MIN_H, LOG_MAX_H = 220, 620
+
+StaticPopupDialogs["ZTGL_CONFIRM_CLEAR_LOG"] = {
+    text = "Clear all saved items from your persistent 90-day GroupLoot Log?\n\nThis cannot be undone.",
+    button1 = "Clear Log",
+    button2 = "Cancel",
+    OnAccept = function()
+        if ZTGL.LootLedger then
+            ZTGL.LootLedger:ClearPersistentLog()
+        end
+    end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
+function LootLedger:ClearPersistentLog(silent)
+    local ldb = self:GetLogDB()
+    if not ldb then return end
+    wipe(ldb.entries)
+    self.logPage = 1
+    if self.logFrame and self.logFrame:IsShown() then
+        self:RenderLog()
+    end
+    if not silent then
+        Utils:Print("GroupLoot persistent Log cleared.")
+    end
+end
+
+function LootLedger:AcquireLogDivider(index)
+    self.logDividerPool = self.logDividerPool or {}
+    local tex = self.logDividerPool[index]
+    if not tex then
+        tex = self.logScrollChild:CreateTexture(nil, "ARTWORK")
+        self.logDividerPool[index] = tex
+    end
+    StyleDividerTexture(tex)
+    return tex
+end
+
+function LootLedger:AcquireLogHeaderRow(index)
+    self.logHeaderPool = self.logHeaderPool or {}
+    local row = self.logHeaderPool[index]
+    if not row then
+        row = CreateFrame("Button", nil, self.logScrollChild)
+        row:SetHeight(18)
+
+        local hl = row:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(1, 1, 1, 0.08)
+
+        local iconHolder = CreateFrame("Frame", nil, row)
+        iconHolder:SetSize(14, 14)
+        iconHolder:SetPoint("LEFT", row, "LEFT", 2, 0)
+        row.iconHolder = iconHolder
+
+        local icon = iconHolder:CreateTexture(nil, "ARTWORK")
+        icon:SetAllPoints()
+        icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        row.icon = icon
+        Reg("icons", { texture = icon, parent = iconHolder })
+
+        local meta = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        meta:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+        meta:SetJustifyH("RIGHT")
+        if meta.SetWordWrap then meta:SetWordWrap(false) end
+        row.meta = Reg("fontStrings", meta)
+
+        local txt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        txt:SetPoint("LEFT", iconHolder, "RIGHT", 5, 0)
+        txt:SetPoint("RIGHT", meta, "LEFT", -6, 0)
+        txt:SetJustifyH("LEFT")
+        if txt.SetWordWrap then txt:SetWordWrap(false) end
+        row.text = Reg("fontStrings", txt)
+
+        row:SetScript("OnEnter", function(self)
+            if self.itemLink and GameTooltip and LootLedger.logFrame then
+                GameTooltip:SetOwner(LootLedger.logFrame, "ANCHOR_LEFT")
+                pcall(GameTooltip.SetHyperlink, GameTooltip, self.itemLink)
+                GameTooltip:Show()
+            end
+        end)
+        row:SetScript("OnLeave", function()
+            if GameTooltip then GameTooltip:Hide() end
+        end)
+        row:SetScript("OnClick", function(self, button)
+            if not self.itemLink then return end
+            if HandleModifiedItemClick and HandleModifiedItemClick(self.itemLink) then
+                return
+            end
+            if SetItemRef then
+                local linkData = self.itemLink:match("|H([^|]+)|h")
+                if linkData then
+                    SetItemRef(linkData, self.itemLink, button, self)
+                end
+            end
+        end)
+
+        self.logHeaderPool[index] = row
+    end
+    return row
+end
+
+function LootLedger:AcquireLogLineRow(index)
+    self.logLinePool = self.logLinePool or {}
+    local fs = self.logLinePool[index]
+    if not fs then
+        fs = self.logScrollChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetJustifyH("LEFT")
+        if fs.SetWordWrap then fs:SetWordWrap(false) end
+        fs = Reg("fontStrings", fs)
+        self.logLinePool[index] = fs
+    end
+    return fs
+end
+
+local function FormatLogTimestamp(ts, zone)
+    local dateStr = (ts and ts > 0 and date) and date("%m/%d %H:%M", ts) or ""
+    if zone and zone ~= "" then
+        local shortZone = (#zone > 18) and (zone:sub(1, 16) .. "..") or zone
+        return (dateStr ~= "") and (dateStr .. " · " .. shortZone) or shortZone
+    end
+    return dateStr
+end
+
+function LootLedger:EnsureLogFrame()
+    if self.logFrame then return self.logFrame end
+    local ldb = self:GetLogDB()
+
+    self.logPage = 1
+    self.logWinnersOnly = false
+    self.logShowPasses = false
+    self.logSearchQuery = ""
+    self.logHeaderPool = {}
+    self.logLinePool = {}
+    self.logDividerPool = {}
+
+    local f = CreateFrame("Frame", "ZipTrixGroupLootLedgerLogFrame", UIParent, "BasicFrameTemplateWithInset")
+    f:SetSize(
+        math.max(LOG_MIN_W, math.min(LOG_MAX_W, (ldb and ldb.width) or 430)),
+        math.max(LOG_MIN_H, math.min(LOG_MAX_H, (ldb and ldb.height) or 380))
+    )
+    f:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+    f:SetFrameStrata("HIGH")
+    f:SetClampedToScreen(true)
+    f:EnableMouse(true)
+    f:SetMovable(true)
+    f:SetResizable(true)
+    if f.SetResizeBounds then
+        f:SetResizeBounds(LOG_MIN_W, LOG_MIN_H, LOG_MAX_W, LOG_MAX_H)
+    elseif f.SetMinResize then
+        f:SetMinResize(LOG_MIN_W, LOG_MIN_H)
+        f:SetMaxResize(LOG_MAX_W, LOG_MAX_H)
+    end
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    table.insert(UISpecialFrames, "ZipTrixGroupLootLedgerLogFrame")
+
+    f.ztgl_shellOpts = { bottomBar = 28 }
+    if f.Inset then
+        f.Inset:ClearAllPoints()
+        f.Inset:SetPoint("TOPLEFT", f, "TOPLEFT", 6, -26)
+        f.Inset:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -6, 28)
+    end
+
+    f:SetScript("OnShow", function()
+        LootLedger:UpdateToolbarVisuals()
+    end)
+    f:SetScript("OnHide", function()
+        LootLedger:UpdateToolbarVisuals()
+    end)
+
+    Reg("frames", f)
+    if f.Inset then Reg("insets", f.Inset) end
+    if f.CloseButton then Reg("closeButtons", f.CloseButton) end
+
+    local chrome = CreateFrame("Frame", nil, f)
+    chrome:SetAllPoints(f)
+    chrome:SetFrameLevel(f:GetFrameLevel() + 2)
+
+    local logo = chrome:CreateTexture(nil, "OVERLAY")
+    logo:SetSize(14, 14)
+    logo:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -5)
+    logo:SetTexture("Interface\\AddOns\\ZipTrix_GroupLoot\\Assets\\logo-round")
+
+    local titleText = f.TitleText or chrome:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    titleText:ClearAllPoints()
+    titleText:SetPoint("LEFT", logo, "RIGHT", 5, 0)
+    titleText:SetPoint("RIGHT", f, "TOPRIGHT", -28, -12)
+    titleText:SetJustifyH("LEFT")
+    if titleText.SetWordWrap then titleText:SetWordWrap(false) end
+    self.logTitleText = Reg("fontStrings", titleText)
+
+    local headerDiv = chrome:CreateTexture(nil, "ARTWORK")
+    headerDiv:SetPoint("TOPLEFT", f, "TOPLEFT", 2, -25)
+    headerDiv:SetPoint("TOPRIGHT", f, "TOPRIGHT", -2, -25)
+    self.logHeaderDivider = headerDiv
+
+    local footerDiv = chrome:CreateTexture(nil, "ARTWORK")
+    footerDiv:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 4, 28)
+    footerDiv:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -4, 28)
+    self.logFooterDivider = footerDiv
+
+    StyleChromeDivider(headerDiv, true)
+    StyleChromeDivider(footerDiv, false)
+
+    -- Search box below header (-31..-51px)
+    local searchBox = CreateFrame("EditBox", "ZipTrixGroupLootLedgerLogSearch", f, "InputBoxTemplate")
+    searchBox:SetHeight(20)
+    searchBox:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -31)
+    searchBox:SetPoint("TOPRIGHT", f, "TOPRIGHT", -14, -31)
+    searchBox:SetAutoFocus(false)
+    searchBox:SetTextInsets(6, 20, 1, 0)
+    Reg("editBoxes", searchBox)
+
+    local placeholder = searchBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    placeholder:SetPoint("LEFT", searchBox, "LEFT", 8, 0)
+    placeholder:SetText("Search item, winner, or dungeon...")
+    Reg("fontStrings", placeholder)
+
+    searchBox:SetScript("OnTextChanged", function(self)
+        local txt = Utils:Trim(self:GetText() or "")
+        placeholder:SetShown(txt == "" and not self:HasFocus())
+        LootLedger.logSearchQuery = txt:lower()
+        LootLedger.logPage = 1
+        LootLedger:RenderLog()
+    end)
+    searchBox:SetScript("OnEditFocusGained", function(self)
+        placeholder:Hide()
+    end)
+    searchBox:SetScript("OnEditFocusLost", function(self)
+        placeholder:SetShown(Utils:Trim(self:GetText() or "") == "")
+    end)
+    searchBox:SetScript("OnEscapePressed", function(self)
+        self:SetText("")
+        self:ClearFocus()
+    end)
+    self.logSearchBox = searchBox
+
+    -- ScrollFrame body (-58..+32px)
+    local scrollFrame = CreateFrame("ScrollFrame", "ZipTrixGroupLootLedgerLogScroll", f, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", f, "TOPLEFT", 10, -58)
+    scrollFrame:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -28, 32)
+    scrollFrame:EnableMouseWheel(true)
+    if scrollFrame.ScrollBar then
+        Reg("scrollBars", scrollFrame.ScrollBar)
+    end
+
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetSize(380, 260)
+    scrollFrame:SetScrollChild(scrollChild)
+
+    scrollFrame:SetScript("OnMouseWheel", function(self, delta)
+        local maxScroll = math.max(0, self:GetVerticalScrollRange() or 0)
+        local cur = self:GetVerticalScroll() or 0
+        self:SetVerticalScroll(math.max(0, math.min(maxScroll, cur - (delta * 36))))
+    end)
+
+    self.logScrollFrame = scrollFrame
+    self.logScrollChild = scrollChild
+
+    local emptyText = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    emptyText:SetPoint("CENTER", scrollFrame, "CENTER", 0, 0)
+    emptyText:SetWidth(280)
+    emptyText:SetJustifyH("CENTER")
+    self.logEmptyText = Reg("fontStrings", emptyText)
+
+    -- Footer Band (0..28px): Borderless transparent text controls
+    local footer = CreateFrame("Frame", nil, f)
+    footer:SetHeight(22)
+    footer:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 8, 3)
+    footer:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -20, 3)
+    footer:SetFrameLevel(f:GetFrameLevel() + 4)
+
+    local logWinBtn = CreateFooterTextButton(footer, "Win", "Winners Only", "Show only winning rolls in the Log.", function()
+        LootLedger.logWinnersOnly = not LootLedger.logWinnersOnly
+        LootLedger:RenderLog()
+    end)
+    logWinBtn:SetPoint("LEFT", footer, "LEFT", 2, 0)
+    self.logWinBtn = logWinBtn
+
+    local logPassBtn = CreateFooterTextButton(footer, "Pass", "Show Passes", "Toggle Pass rolls in the Log.", function()
+        LootLedger.logShowPasses = not LootLedger.logShowPasses
+        LootLedger:RenderLog()
+    end)
+    logPassBtn:SetPoint("LEFT", logWinBtn, "RIGHT", 10, 0)
+    self.logPassBtn = logPassBtn
+
+    local pageText = footer:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    pageText:SetPoint("CENTER", footer, "CENTER", 0, 1)
+    pageText:SetTextColor(0.80, 0.80, 0.85, 1)
+    self.logPageText = Reg("fontStrings", pageText)
+
+    local prevBtn = CreateFooterTextButton(footer, "< Prev", "Previous Page", "View newer log entries.", function()
+        if (LootLedger.logPage or 1) > 1 then
+            LootLedger.logPage = LootLedger.logPage - 1
+            LootLedger:RenderLog()
+        end
+    end)
+    prevBtn:SetPoint("RIGHT", pageText, "LEFT", -6, 0)
+    self.logPrevBtn = prevBtn
+
+    local nextBtn = CreateFooterTextButton(footer, "Next >", "Next Page", "View older log entries.", function()
+        LootLedger.logPage = (LootLedger.logPage or 1) + 1
+        LootLedger:RenderLog()
+    end)
+    nextBtn:SetPoint("LEFT", pageText, "RIGHT", 6, 0)
+    self.logNextBtn = nextBtn
+
+    local clearLogBtn = CreateFooterTextButton(footer, "Clr Log", "Clear Persistent Log", "Permanently erase all saved entries in the 90-day GroupLoot Log.", function()
+        StaticPopup_Show("ZTGL_CONFIRM_CLEAR_LOG")
+    end)
+    clearLogBtn:SetPoint("RIGHT", footer, "RIGHT", 0, 0)
+    self.logClearBtn = clearLogBtn
+
+    -- Resize Handle
+    local resizeHandle = CreateFrame("Button", nil, f)
+    resizeHandle:SetSize(14, 14)
+    resizeHandle:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -3, 3)
+    resizeHandle:SetFrameLevel(f:GetFrameLevel() + 10)
+    resizeHandle:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+    resizeHandle:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+    resizeHandle:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+    resizeHandle:SetScript("OnMouseDown", function() f:StartSizing("BOTTOMRIGHT") end)
+    resizeHandle:SetScript("OnMouseUp", function() f:StopMovingOrSizing() end)
+
+    f:SetScript("OnSizeChanged", function(self, width, height)
+        local cw = math.max(LOG_MIN_W, math.min(LOG_MAX_W, width))
+        local ch = math.max(LOG_MIN_H, math.min(LOG_MAX_H, height))
+        if math.abs(width - cw) > 0.5 then self:SetWidth(cw) end
+        if math.abs(height - ch) > 0.5 then self:SetHeight(ch) end
+        local curLog = LootLedger:GetLogDB()
+        if curLog then
+            local prevW = curLog.width or 430
+            curLog.width = math.floor(cw + 0.5)
+            curLog.height = math.floor(ch + 0.5)
+            if math.abs(curLog.width - prevW) >= 4 then
+                LootLedger:RenderLog()
+            end
+        end
+    end)
+
+    f:Hide()
+    self.logFrame = f
+    return f
+end
+
+function LootLedger:RenderLog()
+    if not self.logFrame or not self.logScrollFrame or not self.logScrollChild then return end
+    local ldb = self:GetLogDB()
+    if not ldb then return end
+
+    local entries = ldb.entries or {}
+    local q = self.logSearchQuery or ""
+    local matched = {}
+
+    -- Newest first
+    for i = #entries, 1, -1 do
+        local e = entries[i]
+        if type(e) == "table" then
+            if q == "" then
+                matched[#matched + 1] = e
+            else
+                local hit = false
+                if e.n and e.n:lower():find(q, 1, true) then hit = true end
+                if not hit and e.l and e.l:lower():find(q, 1, true) then hit = true end
+                if not hit and e.w and e.w:lower():find(q, 1, true) then hit = true end
+                if not hit and e.z and e.z:lower():find(q, 1, true) then hit = true end
+                if not hit and type(e.r) == "table" then
+                    for _, rr in ipairs(e.r) do
+                        if type(rr[1]) == "string" and rr[1]:lower():find(q, 1, true) then
+                            hit = true
+                            break
+                        end
+                    end
+                end
+                if hit then matched[#matched + 1] = e end
+            end
+        end
+    end
+
+    local totalMatched = #matched
+    local totalPages = math.max(1, math.ceil(totalMatched / LOG_PAGE_SIZE))
+    local page = math.max(1, math.min(totalPages, self.logPage or 1))
+    self.logPage = page
+
+    if self.logTitleText then
+        self.logTitleText:SetText(string.format("|cffffd100LootLedger Log|r |cffcccccc(%d)|r", #entries))
+    end
+    if self.logPageText then
+        self.logPageText:SetText(string.format("%d / %d", page, totalPages))
+    end
+    SetFooterButtonState(self.logWinBtn, self.logWinnersOnly and "active" or "available")
+    SetFooterButtonState(self.logPassBtn, self.logWinnersOnly and "muted" or (self.logShowPasses and "active" or "available"))
+    SetFooterButtonState(self.logPrevBtn, (page > 1) and "available" or "muted")
+    SetFooterButtonState(self.logNextBtn, (page < totalPages) and "available" or "muted")
+    SetFooterButtonState(self.logClearBtn, (#entries > 0) and "available" or "muted")
+
+    local contentW = self.logScrollFrame:GetWidth()
+    if not contentW or contentW < 100 then
+        contentW = ((self.logFrame:GetWidth() or 430) - 44)
+    end
+    self.logScrollChild:SetWidth(contentW)
+
+    local startIdx = (page - 1) * LOG_PAGE_SIZE + 1
+    local endIdx = math.min(totalMatched, startIdx + LOG_PAGE_SIZE - 1)
+
+    local headerIdx, lineIdx, dividerIdx = 0, 0, 0
+    local renderedBlocks = 0
+    local yOffset = 2
+
+    for idx = startIdx, endIdx do
+        local e = matched[idx]
+        local linesToShow = {}
+        local hasWinnerLine = false
+
+        for _, rr in ipairs(e.r or {}) do
+            local rType = CODE_TO_ROLL_TYPE[rr[3]] or "Need"
+            local isWin = rr[5] == 1
+            local rollNum = (type(rr[4]) == "number" and rr[4] > 0) and rr[4] or nil
+            local entryObj = {
+                shortName = rr[1],
+                classFile = (rr[2] ~= "") and rr[2] or nil,
+                rollType = rType,
+                roll = rollNum,
+                isWinner = isWin,
+            }
+            if self.logWinnersOnly then
+                if isWin then
+                    linesToShow[#linesToShow + 1] = FormatRollLine(entryObj)
+                    hasWinnerLine = true
+                end
+            else
+                if rType ~= "Pass" or self.logShowPasses then
+                    linesToShow[#linesToShow + 1] = FormatRollLine(entryObj)
+                end
+            end
+        end
+
+        if #linesToShow == 0 then
+            if e.w and e.w ~= "" then
+                linesToShow[1] = string.format("|cff00ff00Won|r %s |cff00ff00<<|r", ColorizePlayerName(e.w, e.wc))
+            elseif e.ap then
+                if not self.logWinnersOnly then
+                    linesToShow[1] = "|cff777777Everyone passed|r"
+                end
+            end
+        elseif self.logWinnersOnly and not hasWinnerLine and e.w and e.w ~= "" then
+            linesToShow[1] = string.format("|cff00ff00Won|r %s |cff00ff00<<|r", ColorizePlayerName(e.w, e.wc))
+        end
+
+        if #linesToShow > 0 then
+            if renderedBlocks > 0 then
+                yOffset = yOffset + 4
+                dividerIdx = dividerIdx + 1
+                local div = self:AcquireLogDivider(dividerIdx)
+                div:ClearAllPoints()
+                div:SetPoint("TOPLEFT", self.logScrollChild, "TOPLEFT", 4, -yOffset)
+                div:SetPoint("TOPRIGHT", self.logScrollChild, "TOPRIGHT", -4, -yOffset)
+                div:Show()
+                yOffset = yOffset + 6
+            end
+
+            headerIdx = headerIdx + 1
+            local hdr = self:AcquireLogHeaderRow(headerIdx)
+            hdr:ClearAllPoints()
+            hdr:SetPoint("TOPLEFT", self.logScrollChild, "TOPLEFT", 0, -yOffset)
+            hdr:SetPoint("TOPRIGHT", self.logScrollChild, "TOPRIGHT", 0, -yOffset)
+            hdr.itemLink = e.l
+            hdr.meta:SetText("|cff888899" .. FormatLogTimestamp(e.t, e.z) .. "|r")
+            if e.ic then
+                hdr.icon:SetTexture(e.ic)
+                hdr.iconHolder:Show()
+                hdr.text:ClearAllPoints()
+                hdr.text:SetPoint("LEFT", hdr.iconHolder, "RIGHT", 5, 0)
+                hdr.text:SetPoint("RIGHT", hdr.meta, "LEFT", -6, 0)
+            else
+                hdr.iconHolder:Hide()
+                hdr.text:ClearAllPoints()
+                hdr.text:SetPoint("LEFT", hdr, "LEFT", 2, 0)
+                hdr.text:SetPoint("RIGHT", hdr.meta, "LEFT", -6, 0)
+            end
+            hdr.text:SetText(e.l or ("|cffffffff[" .. tostring(e.n or "Item") .. "]|r"))
+            hdr:Show()
+            yOffset = yOffset + 19
+
+            for _, line in ipairs(linesToShow) do
+                lineIdx = lineIdx + 1
+                local fs = self:AcquireLogLineRow(lineIdx)
+                fs:ClearAllPoints()
+                fs:SetPoint("TOPLEFT", self.logScrollChild, "TOPLEFT", 12, -yOffset)
+                fs:SetPoint("TOPRIGHT", self.logScrollChild, "TOPRIGHT", -2, -yOffset)
+                fs:SetText(line)
+                fs:Show()
+                yOffset = yOffset + 15
+            end
+
+            renderedBlocks = renderedBlocks + 1
+        end
+    end
+
+    for i = headerIdx + 1, #(self.logHeaderPool or {}) do
+        self.logHeaderPool[i]:Hide()
+    end
+    for i = lineIdx + 1, #(self.logLinePool or {}) do
+        self.logLinePool[i]:Hide()
+    end
+    for i = dividerIdx + 1, #(self.logDividerPool or {}) do
+        self.logDividerPool[i]:Hide()
+    end
+
+    local viewH = self.logScrollFrame:GetHeight() or 240
+    self.logScrollChild:SetHeight(math.max(viewH, yOffset + 6))
+    self.logScrollFrame:UpdateScrollChildRect()
+    self.logScrollFrame:SetVerticalScroll(0)
+
+    if self.logEmptyText then
+        if renderedBlocks == 0 then
+            if q ~= "" then
+                self.logEmptyText:SetText("No matching log entries for \"" .. q .. "\".")
+            elseif #entries == 0 then
+                self.logEmptyText:SetText("No Group Loot history recorded yet.\n\nDungeon & open-world Group Loot rolls are saved here for up to 90 days (500 items max).\nRaid Gargul rolls are not touched.")
+            else
+                self.logEmptyText:SetText("No matching entries on this filter.")
+            end
+            self.logEmptyText:Show()
+        else
+            self.logEmptyText:Hide()
+        end
+    end
+end
+
+function LootLedger:ShowLog()
+    if not self.initialized then self:Initialize() end
+    self:PruneLog()
+    local f = self:EnsureLogFrame()
+    f:Show()
+    self:RenderLog()
+    self:UpdateToolbarVisuals()
+end
+
+function LootLedger:HideLog()
+    if self.logFrame then
+        self.logFrame:Hide()
+    end
+    self:UpdateToolbarVisuals()
+end
+
+function LootLedger:ToggleLog()
+    if self.logFrame and self.logFrame:IsShown() then
+        self:HideLog()
+    else
+        self:ShowLog()
+    end
+end
+
+-- ==========================================
 -- Built-In Interactive Test Demo (/auto ledger test)
 -- ==========================================
 function LootLedger:RunTestDemo()
@@ -1366,18 +2567,18 @@ function LootLedger:RunTestDemo()
     local warglaiveLink = "|cffff8000|Hitem:32837::::::::60:::::::|h[Warglaive of Azzinoth]|h|r"
     local thunderfuryLink = "|cffff8000|Hitem:19019::::::::60:::::::|h[Thunderfury, Blessed Blade of the Windseeker]|h|r"
 
-    Utils:Print("Running LootLedger demo (simulating 2 rolled items)...")
+    Utils:Print("Running LootLedger demo (simulating 2 rolled items — also logged to Log)...")
 
-    self:OnLootMessage("Greed Roll - 12 for " .. warglaiveLink .. " by Tom Riddle")
-    self:OnLootMessage("Need Roll - 2 for " .. warglaiveLink .. " by Jack Sparrow")
-    self:OnLootMessage("Need Roll - 10 for " .. warglaiveLink .. " by Bill Nye")
+    self:OnLootMessage("Greed Roll - 12 for " .. warglaiveLink .. " by Tom Riddle |HlootHistory:11157344|h[Loot]|h")
+    self:OnLootMessage("Need Roll - 2 for " .. warglaiveLink .. " by Jack Sparrow |HlootHistory:11157344|h[Loot]|h")
+    self:OnLootMessage("Need Roll - 10 for " .. warglaiveLink .. " by Bill Nye |HlootHistory:11157344|h[Loot]|h")
     self:OnLootMessage("Gandalf passed on: " .. warglaiveLink)
-    self:OnLootMessage("Bill Nye won: " .. warglaiveLink)
+    self:OnLootMessage("Bill Nye won: " .. warglaiveLink .. " |HlootHistory:11157344|h[Loot]|h")
 
     C_Timer.After(0.6, function()
-        LootLedger:OnLootMessage("Greed Roll - 47 for " .. thunderfuryLink .. " by Tom Riddle")
-        LootLedger:OnLootMessage("Disenchant Roll - 63 for " .. thunderfuryLink .. " by Gandalf")
-        LootLedger:OnLootMessage("Greed Roll - 88 for " .. thunderfuryLink .. " by Aragorn")
-        LootLedger:OnLootMessage("Aragorn won: " .. thunderfuryLink)
+        LootLedger:OnLootMessage("Greed Roll - 47 for " .. thunderfuryLink .. " by Tom Riddle |HlootHistory:11157345|h[Loot]|h")
+        LootLedger:OnLootMessage("Disenchant Roll - 63 for " .. thunderfuryLink .. " by Gandalf |HlootHistory:11157345|h[Loot]|h")
+        LootLedger:OnLootMessage("Greed Roll - 88 for " .. thunderfuryLink .. " by Aragorn |HlootHistory:11157345|h[Loot]|h")
+        LootLedger:OnLootMessage("Aragorn won: " .. thunderfuryLink .. " |HlootHistory:11157345|h[Loot]|h")
     end)
 end
